@@ -18,6 +18,8 @@ enum SortCol {
     Pid,
     Cpu,
     Mem,
+    Gpu,
+    Net,
     Io,
     Nice,
     User,
@@ -42,6 +44,8 @@ struct AppModel {
 
     // Apps tab state
     app_search: String,
+    app_sort_col: SortCol,
+    app_sort_desc: bool,
     selected_app_key: Option<String>,
 
     // Processes tab state
@@ -77,6 +81,8 @@ pub fn build_main_window(app: &gtk4::Application) -> gtk4::ApplicationWindow {
         pulse_phase: 0.0,
         active_page: "overview".into(),
         app_search: String::new(),
+        app_sort_col: SortCol::Mem,
+        app_sort_desc: true,
         selected_app_key: None,
         proc_search: String::new(),
         proc_filter: ProcFilter::All,
@@ -897,7 +903,7 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
 
     vbox.append(&make_page_header(
         "Aplicaciones (por CGroup)",
-        "Memoria real por cgroup (igual que KDE System Monitor) + desglose de subprocesos hijos",
+        "Ordena por RAM, CPU, GPU, Internet o Disco + desglose de subprocesos hijos",
     ));
 
     // Toolbar
@@ -916,10 +922,125 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
     toolbar.append(&term_btn);
     toolbar.append(&kill_btn);
     vbox.append(&toolbar);
-    vbox.append(&status_lbl);
 
-    // Column Header
-    let hdr = make_apps_header_row();
+    // Quick Sort Chips for Apps (RAM, CPU, GPU, Internet, Disco, Nombre)
+    let app_sort_chips_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let sort_lbl = gtk4::Label::new(Some("Ordenar por:"));
+    sort_lbl.add_css_class("muted-label");
+    app_sort_chips_row.append(&sort_lbl);
+
+    let app_sort_defs = [
+        (SortCol::Mem, "RAM"),
+        (SortCol::Cpu, "CPU"),
+        (SortCol::Gpu, "GPU"),
+        (SortCol::Net, "Internet"),
+        (SortCol::Io, "Disco"),
+        (SortCol::Name, "Nombre"),
+    ];
+    let app_sort_btns: Rc<RefCell<Vec<(SortCol, String, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let app_sort_trigger: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+
+    let refresh_app_sort_chips = {
+        let m = model.clone();
+        let btns = app_sort_btns.clone();
+        Rc::new(move || {
+            let (cur, desc) = {
+                let mm = m.borrow();
+                (mm.app_sort_col, mm.app_sort_desc)
+            };
+            for (c, base, b) in btns.borrow().iter() {
+                if *c == cur {
+                    b.add_css_class("chip-active");
+                    b.set_label(&format!("{} {}", base, if desc { "▼" } else { "▲" }));
+                } else {
+                    b.remove_css_class("chip-active");
+                    b.set_label(base);
+                }
+            }
+        })
+    };
+
+    for (col, label) in app_sort_defs {
+        let b = gtk4::Button::with_label(label);
+        b.add_css_class("chip-btn");
+        let m = model.clone();
+        let rchips = refresh_app_sort_chips.clone();
+        let trig = app_sort_trigger.clone();
+        b.connect_clicked(move |_| {
+            {
+                let mut mm = m.borrow_mut();
+                if mm.app_sort_col == col {
+                    mm.app_sort_desc = !mm.app_sort_desc;
+                } else {
+                    mm.app_sort_col = col;
+                    mm.app_sort_desc = col != SortCol::Name;
+                }
+            }
+            rchips();
+            if let Some(t) = trig.borrow().as_ref() {
+                t();
+            }
+        });
+        app_sort_btns
+            .borrow_mut()
+            .push((col, label.to_string(), b.clone()));
+        app_sort_chips_row.append(&b);
+    }
+    refresh_app_sort_chips();
+    status_lbl.set_hexpand(true);
+    status_lbl.set_halign(gtk4::Align::End);
+    app_sort_chips_row.append(&status_lbl);
+    vbox.append(&app_sort_chips_row);
+
+    // Clickable Sortable Column Header for Apps
+    let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    hdr.add_css_class("table-header");
+    let app_hdr_cols = [
+        (Some(SortCol::Name), "Aplicación", 0, true),
+        (None, "Procs", 54, false),
+        (Some(SortCol::Cpu), "CPU %", 70, false),
+        (Some(SortCol::Mem), "RAM", 92, false),
+        (Some(SortCol::Gpu), "GPU %", 68, false),
+        (Some(SortCol::Net), "Internet", 88, false),
+        (Some(SortCol::Io), "Disco I/O", 88, false),
+    ];
+    for (col_opt, title, w, exp) in app_hdr_cols {
+        if let Some(col) = col_opt {
+            let b = gtk4::Button::with_label(title);
+            b.add_css_class("sort-hdr-btn");
+            if exp {
+                b.set_hexpand(true);
+            } else {
+                b.set_size_request(w, -1);
+            }
+            let m = model.clone();
+            let rchips = refresh_app_sort_chips.clone();
+            let trig = app_sort_trigger.clone();
+            b.connect_clicked(move |_| {
+                {
+                    let mut mm = m.borrow_mut();
+                    if mm.app_sort_col == col {
+                        mm.app_sort_desc = !mm.app_sort_desc;
+                    } else {
+                        mm.app_sort_col = col;
+                        mm.app_sort_desc = col != SortCol::Name;
+                    }
+                }
+                rchips();
+                if let Some(t) = trig.borrow().as_ref() {
+                    t();
+                }
+            });
+            hdr.append(&b);
+        } else {
+            let l = gtk4::Label::new(Some(title));
+            l.add_css_class("table-hdr-lbl");
+            l.set_size_request(w, -1);
+            l.set_xalign(1.0);
+            hdr.append(&l);
+        }
+    }
     vbox.append(&hdr);
 
     // Split: App list + Selected app child-processes panel
@@ -1049,14 +1170,44 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
             }
             rk.borrow_mut().clear();
 
-            let (q, sel_key, groups) = {
+            let (q, sel_key, sort_col, sort_desc, mut groups) = {
                 let mm = m.borrow();
                 (
                     mm.app_search.to_lowercase(),
                     mm.selected_app_key.clone(),
+                    mm.app_sort_col,
+                    mm.app_sort_desc,
                     mm.snapshot.app_groups.clone(),
                 )
             };
+
+            groups.sort_by(|a, b| {
+                let ord = match sort_col {
+                    SortCol::Name => a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()),
+                    SortCol::Cpu => a
+                        .total_cpu_pct
+                        .partial_cmp(&b.total_cpu_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    SortCol::Gpu => a
+                        .total_gpu_pct
+                        .partial_cmp(&b.total_gpu_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    SortCol::Net => a
+                        .net_bytes_sec
+                        .partial_cmp(&b.net_bytes_sec)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    SortCol::Io => a
+                        .io_bytes_sec
+                        .partial_cmp(&b.io_bytes_sec)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    _ => {
+                        let ma = a.cgroup_mem_bytes.unwrap_or(a.total_rss_bytes);
+                        let mb = b.cgroup_mem_bytes.unwrap_or(b.total_rss_bytes);
+                        ma.cmp(&mb)
+                    }
+                };
+                if sort_desc { ord.reverse() } else { ord }
+            });
 
             let mut row_to_select: Option<i32> = None;
             let mut idx = 0i32;
@@ -1067,7 +1218,7 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 {
                     continue;
                 }
-                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 row_box.add_css_class("data-row");
 
                 let name = gtk4::Label::new(Some(&g.display_name));
@@ -1077,28 +1228,41 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 name.add_css_class("row-title");
 
                 let procs = gtk4::Label::new(Some(&format!("{}", g.pids.len())));
-                procs.set_size_request(70, -1);
+                procs.set_size_request(54, -1);
                 procs.set_xalign(1.0);
                 procs.add_css_class("muted-label");
 
                 let cpu = gtk4::Label::new(Some(&format!("{:.1}%", g.total_cpu_pct)));
-                cpu.set_size_request(82, -1);
+                cpu.set_size_request(70, -1);
                 cpu.set_xalign(1.0);
                 cpu.add_css_class("mono-cyan");
 
                 let mem_bytes = g.cgroup_mem_bytes.unwrap_or(g.total_rss_bytes);
                 let mem_lbl = gtk4::Label::new(Some(&format_bytes(mem_bytes)));
-                mem_lbl.set_size_request(112, -1);
+                mem_lbl.set_size_request(92, -1);
                 mem_lbl.set_xalign(1.0);
                 mem_lbl.add_css_class("mono-violet");
 
-                let rss_lbl = gtk4::Label::new(Some(&format_bytes(g.total_rss_bytes)));
-                rss_lbl.set_size_request(100, -1);
-                rss_lbl.set_xalign(1.0);
-                rss_lbl.add_css_class("muted-label");
+                let gpu_lbl = gtk4::Label::new(Some(&format!("{:.1}%", g.total_gpu_pct)));
+                gpu_lbl.set_size_request(68, -1);
+                gpu_lbl.set_xalign(1.0);
+                gpu_lbl.add_css_class(if g.total_gpu_pct >= 5.0 {
+                    "mono-emerald"
+                } else {
+                    "muted-label"
+                });
+
+                let net_lbl = gtk4::Label::new(Some(&format_rate(g.net_bytes_sec)));
+                net_lbl.set_size_request(88, -1);
+                net_lbl.set_xalign(1.0);
+                net_lbl.add_css_class(if g.net_bytes_sec >= 1024.0 {
+                    "mono-pink"
+                } else {
+                    "muted-label"
+                });
 
                 let io_lbl = gtk4::Label::new(Some(&format_rate(g.io_bytes_sec)));
-                io_lbl.set_size_request(95, -1);
+                io_lbl.set_size_request(88, -1);
                 io_lbl.set_xalign(1.0);
                 io_lbl.add_css_class("muted-label");
 
@@ -1106,7 +1270,8 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 row_box.append(&procs);
                 row_box.append(&cpu);
                 row_box.append(&mem_lbl);
-                row_box.append(&rss_lbl);
+                row_box.append(&gpu_lbl);
+                row_box.append(&net_lbl);
                 row_box.append(&io_lbl);
 
                 lb.append(&row_box);
@@ -1124,6 +1289,8 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
             rc();
         })
     };
+
+    *app_sort_trigger.borrow_mut() = Some(update.clone());
 
     {
         let m = model.clone();
@@ -1256,17 +1423,83 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
     chips_row.append(&count_lbl);
     vbox.append(&chips_row);
 
+    // Quick Sort Chips for Processes (RAM, CPU, GPU, Internet, Disco, Nombre)
+    let proc_sort_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let ps_lbl = gtk4::Label::new(Some("Ordenar por:"));
+    ps_lbl.add_css_class("muted-label");
+    proc_sort_row.append(&ps_lbl);
+
+    let proc_sort_btns: Rc<RefCell<Vec<(SortCol, String, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let refresh_proc_sort_chips = {
+        let m = model.clone();
+        let btns = proc_sort_btns.clone();
+        Rc::new(move || {
+            let (cur, desc) = {
+                let mm = m.borrow();
+                (mm.sort_col, mm.sort_desc)
+            };
+            for (c, base, b) in btns.borrow().iter() {
+                if *c == cur {
+                    b.add_css_class("chip-active");
+                    b.set_label(&format!("{} {}", base, if desc { "▼" } else { "▲" }));
+                } else {
+                    b.remove_css_class("chip-active");
+                    b.set_label(base);
+                }
+            }
+        })
+    };
+
+    for (col, label) in [
+        (SortCol::Cpu, "CPU"),
+        (SortCol::Mem, "RAM"),
+        (SortCol::Gpu, "GPU"),
+        (SortCol::Net, "Internet"),
+        (SortCol::Io, "Disco"),
+        (SortCol::Name, "Nombre"),
+    ] {
+        let b = gtk4::Button::with_label(label);
+        b.add_css_class("chip-btn");
+        let m = model.clone();
+        let rc = refresh_proc_sort_chips.clone();
+        let trig = filter_trigger.clone();
+        b.connect_clicked(move |_| {
+            {
+                let mut mm = m.borrow_mut();
+                if mm.sort_col == col {
+                    mm.sort_desc = !mm.sort_desc;
+                } else {
+                    mm.sort_col = col;
+                    mm.sort_desc = col != SortCol::Name;
+                }
+            }
+            rc();
+            if let Some(t) = trig.borrow().as_ref() {
+                t();
+            }
+        });
+        proc_sort_btns
+            .borrow_mut()
+            .push((col, label.to_string(), b.clone()));
+        proc_sort_row.append(&b);
+    }
+    refresh_proc_sort_chips();
+    vbox.append(&proc_sort_row);
+
     // Sortable Column Headers
     let sort_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     sort_row.add_css_class("table-header");
     let sort_defs = [
         (SortCol::Name, "Proceso", 0, true),
-        (SortCol::Pid, "PID", 68, false),
-        (SortCol::Cpu, "CPU %", 74, false),
-        (SortCol::Mem, "RAM (RSS)", 96, false),
-        (SortCol::Io, "Disco I/O", 92, false),
-        (SortCol::Nice, "Nice", 52, false),
-        (SortCol::User, "Usuario", 82, false),
+        (SortCol::Pid, "PID", 58, false),
+        (SortCol::Cpu, "CPU %", 64, false),
+        (SortCol::Mem, "RAM", 84, false),
+        (SortCol::Gpu, "GPU %", 62, false),
+        (SortCol::Net, "Internet", 82, false),
+        (SortCol::Io, "Disco", 78, false),
+        (SortCol::Nice, "Nice", 44, false),
+        (SortCol::User, "Usuario", 70, false),
     ];
     for (col, title, min_w, expand) in sort_defs {
         let b = gtk4::Button::with_label(title);
@@ -1277,6 +1510,7 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
             b.set_size_request(min_w, -1);
         }
         let m = model.clone();
+        let rc = refresh_proc_sort_chips.clone();
         let trig = filter_trigger.clone();
         b.connect_clicked(move |_| {
             {
@@ -1285,9 +1519,13 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                     mm.sort_desc = !mm.sort_desc;
                 } else {
                     mm.sort_col = col;
-                    mm.sort_desc = matches!(col, SortCol::Cpu | SortCol::Mem | SortCol::Io);
+                    mm.sort_desc = matches!(
+                        col,
+                        SortCol::Cpu | SortCol::Mem | SortCol::Gpu | SortCol::Net | SortCol::Io
+                    );
                 }
             }
+            rc();
             if let Some(t) = trig.borrow().as_ref() {
                 t();
             }
@@ -1489,6 +1727,14 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                         .partial_cmp(&b.cpu_pct)
                         .unwrap_or(std::cmp::Ordering::Equal),
                     SortCol::Mem => a.rss_bytes.cmp(&b.rss_bytes),
+                    SortCol::Gpu => a
+                        .gpu_pct
+                        .partial_cmp(&b.gpu_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    SortCol::Net => a
+                        .net_bytes_sec
+                        .partial_cmp(&b.net_bytes_sec)
+                        .unwrap_or(std::cmp::Ordering::Equal),
                     SortCol::Io => (a.io_read_sec + a.io_write_sec)
                         .partial_cmp(&(b.io_read_sec + b.io_write_sec))
                         .unwrap_or(std::cmp::Ordering::Equal),
@@ -1527,12 +1773,12 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 name_l.add_css_class("row-title");
 
                 let pid_l = gtk4::Label::new(Some(&p.pid.to_string()));
-                pid_l.set_size_request(68, -1);
+                pid_l.set_size_request(58, -1);
                 pid_l.set_xalign(1.0);
                 pid_l.add_css_class("muted-label");
 
                 let cpu_l = gtk4::Label::new(Some(&format!("{:.1}%", p.cpu_pct)));
-                cpu_l.set_size_request(74, -1);
+                cpu_l.set_size_request(64, -1);
                 cpu_l.set_xalign(1.0);
                 cpu_l.add_css_class(if p.cpu_pct >= 20.0 {
                     "mono-pink"
@@ -1541,22 +1787,40 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 });
 
                 let ram_l = gtk4::Label::new(Some(&format_bytes(p.rss_bytes)));
-                ram_l.set_size_request(96, -1);
+                ram_l.set_size_request(84, -1);
                 ram_l.set_xalign(1.0);
                 ram_l.add_css_class("mono-violet");
 
+                let gpu_l = gtk4::Label::new(Some(&format!("{:.1}%", p.gpu_pct)));
+                gpu_l.set_size_request(62, -1);
+                gpu_l.set_xalign(1.0);
+                gpu_l.add_css_class(if p.gpu_pct >= 5.0 {
+                    "mono-emerald"
+                } else {
+                    "muted-label"
+                });
+
+                let net_l = gtk4::Label::new(Some(&format_rate(p.net_bytes_sec)));
+                net_l.set_size_request(82, -1);
+                net_l.set_xalign(1.0);
+                net_l.add_css_class(if p.net_bytes_sec >= 1024.0 {
+                    "mono-pink"
+                } else {
+                    "muted-label"
+                });
+
                 let io_l = gtk4::Label::new(Some(&format_rate(p.io_read_sec + p.io_write_sec)));
-                io_l.set_size_request(92, -1);
+                io_l.set_size_request(78, -1);
                 io_l.set_xalign(1.0);
                 io_l.add_css_class("muted-label");
 
                 let nice_l = gtk4::Label::new(Some(&p.nice.to_string()));
-                nice_l.set_size_request(52, -1);
+                nice_l.set_size_request(44, -1);
                 nice_l.set_xalign(1.0);
                 nice_l.add_css_class("muted-label");
 
                 let usr_l = gtk4::Label::new(Some(&p.user));
-                usr_l.set_size_request(82, -1);
+                usr_l.set_size_request(70, -1);
                 usr_l.set_xalign(1.0);
                 usr_l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 usr_l.add_css_class("muted-label");
@@ -1565,6 +1829,8 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 row.append(&pid_l);
                 row.append(&cpu_l);
                 row.append(&ram_l);
+                row.append(&gpu_l);
+                row.append(&net_l);
                 row.append(&io_l);
                 row.append(&nice_l);
                 row.append(&usr_l);

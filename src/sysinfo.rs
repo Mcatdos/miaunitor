@@ -160,10 +160,13 @@ pub struct ProcessInfo {
     pub uid: u32,
     pub state: char,
     pub cpu_pct: f64,
+    pub gpu_pct: f64,
     pub rss_bytes: u64,
     pub swap_bytes: u64,
     pub io_read_sec: f64,
     pub io_write_sec: f64,
+    pub net_bytes_sec: f64,
+    pub net_sockets: u32,
     pub threads: u32,
     pub nice: i32,
     pub cgroup_app: String,
@@ -194,10 +197,12 @@ pub struct AppGroup {
     pub cgroup_path: String,
     pub pids: Vec<i32>,
     pub total_cpu_pct: f64,
+    pub total_gpu_pct: f64,
     pub total_rss_bytes: u64,
     pub cgroup_mem_bytes: Option<u64>,
     pub total_threads: u32,
     pub io_bytes_sec: f64,
+    pub net_bytes_sec: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -296,7 +301,8 @@ pub struct SystemCollector {
     prev_total_cpu: RawCpuTicks,
     prev_core_cpu: Vec<RawCpuTicks>,
     prev_proc_ticks: HashMap<i32, u64>,
-    prev_proc_io: HashMap<i32, (u64, u64)>,
+    prev_proc_io: HashMap<i32, (u64, u64, u64, u64)>, // rchar, wchar, read_bytes, write_bytes
+    prev_proc_gpu_ns: HashMap<i32, u64>,
     prev_net: HashMap<String, (u64, u64)>,
     prev_disk: HashMap<String, (u64, u64, u64)>, // read_sec, write_sec, ios
     prev_rc6_ms: Option<u64>,
@@ -331,6 +337,7 @@ impl SystemCollector {
             prev_core_cpu,
             prev_proc_ticks: HashMap::new(),
             prev_proc_io: HashMap::new(),
+            prev_proc_gpu_ns: HashMap::new(),
             prev_net: read_raw_net_dev(),
             prev_disk: read_raw_diskstats(),
             prev_rc6_ms: read_intel_rc6_ms(),
@@ -594,8 +601,10 @@ impl SystemCollector {
         let Ok(entries) = fs::read_dir("/proc") else {
             return (Vec::new(), 0);
         };
+        let active_net_inodes = read_active_net_socket_inodes();
         let mut next_ticks = HashMap::with_capacity(self.prev_proc_ticks.len().max(256));
         let mut next_io = HashMap::with_capacity(self.prev_proc_io.len().max(256));
+        let mut next_gpu_ns = HashMap::with_capacity(self.prev_proc_gpu_ns.len().max(64));
         let mut list = Vec::with_capacity(320);
         let mut running = 0usize;
 
@@ -648,16 +657,46 @@ impl SystemCollector {
             // CGroup for app grouping
             let (cgroup_path, cgroup_app) = read_proc_cgroup(pid, &comm);
 
-            // Process I/O (only readable for our own processes without root)
-            let (io_r_sec, io_w_sec) = if let Some((rb, wb)) = read_proc_io_bytes(pid) {
-                let (prb, pwb) = self.prev_proc_io.get(&pid).copied().unwrap_or((rb, wb));
-                next_io.insert(pid, (rb, wb));
-                (
-                    rb.saturating_sub(prb) as f64 / dt,
-                    wb.saturating_sub(pwb) as f64 / dt,
-                )
+            // Scan /proc/<pid>/fd for DRM GPU fdinfo + active TCP/UDP sockets (only for our UID)
+            let (gpu_pct, net_sockets) = if uid == self.my_uid {
+                let (gpu_ns, socks) = read_proc_gpu_and_sockets(pid, &active_net_inodes);
+                let gpct = if gpu_ns > 0 {
+                    next_gpu_ns.insert(pid, gpu_ns);
+                    if let Some(&prev_ns) = self.prev_proc_gpu_ns.get(&pid) {
+                        let dns = gpu_ns.saturating_sub(prev_ns) as f64;
+                        (dns / (dt * 1_000_000_000.0) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                (gpct, socks)
             } else {
-                (0.0, 0.0)
+                (0.0, 0)
+            };
+
+            // Process Disk I/O + Socket/Internet traffic estimate (only readable for our own processes)
+            let (io_r_sec, io_w_sec, net_sec) = if let Some((rc, wc, rb, wb)) = read_proc_io_full(pid) {
+                let (prc, pwc, prb, pwb) = self
+                    .prev_proc_io
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or((rc, wc, rb, wb));
+                next_io.insert(pid, (rc, wc, rb, wb));
+                let drb = rb.saturating_sub(prb);
+                let dwb = wb.saturating_sub(pwb);
+                let drc = rc.saturating_sub(prc);
+                let dwc = wc.saturating_sub(pwc);
+                let non_disk = drc.saturating_sub(drb) + dwc.saturating_sub(dwb);
+                let net_est = if net_sockets > 0 {
+                    non_disk as f64 / dt
+                } else {
+                    0.0
+                };
+                (drb as f64 / dt, dwb as f64 / dt, net_est)
+            } else {
+                (0.0, 0.0, 0.0)
             };
 
             list.push(ProcessInfo {
@@ -669,10 +708,13 @@ impl SystemCollector {
                 uid,
                 state,
                 cpu_pct,
+                gpu_pct,
                 rss_bytes: rss_kb * 1024,
                 swap_bytes: swap_kb * 1024,
                 io_read_sec: io_r_sec,
                 io_write_sec: io_w_sec,
+                net_bytes_sec: net_sec,
+                net_sockets,
                 threads: num_threads,
                 nice,
                 cgroup_app,
@@ -682,6 +724,7 @@ impl SystemCollector {
 
         self.prev_proc_ticks = next_ticks;
         self.prev_proc_io = next_io;
+        self.prev_proc_gpu_ns = next_gpu_ns;
         (list, running)
     }
 }
@@ -872,16 +915,20 @@ fn build_app_groups(processes: &[ProcessInfo]) -> Vec<AppGroup> {
             cgroup_path: p.cgroup_path.clone(),
             pids: Vec::new(),
             total_cpu_pct: 0.0,
+            total_gpu_pct: 0.0,
             total_rss_bytes: 0,
             cgroup_mem_bytes: read_cgroup_memory_current(&p.cgroup_path),
             total_threads: 0,
             io_bytes_sec: 0.0,
+            net_bytes_sec: 0.0,
         });
         entry.pids.push(p.pid);
         entry.total_cpu_pct += p.cpu_pct;
+        entry.total_gpu_pct = (entry.total_gpu_pct + p.gpu_pct).min(100.0);
         entry.total_rss_bytes = entry.total_rss_bytes.saturating_add(p.rss_bytes);
         entry.total_threads = entry.total_threads.saturating_add(p.threads);
         entry.io_bytes_sec += p.io_read_sec + p.io_write_sec;
+        entry.net_bytes_sec += p.net_bytes_sec;
     }
 
     let mut groups: Vec<AppGroup> = map.into_values().collect();
@@ -1553,17 +1600,110 @@ fn prettify_cgroup_unit(unit: &str, fallback_comm: &str) -> String {
 }
 
 fn read_proc_io_bytes(pid: i32) -> Option<(u64, u64)> {
+    let (_, _, r, w) = read_proc_io_full(pid)?;
+    Some((r, w))
+}
+
+fn read_proc_io_full(pid: i32) -> Option<(u64, u64, u64, u64)> {
     let txt = fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    let mut rc = 0u64;
+    let mut wc = 0u64;
     let mut r = 0u64;
     let mut w = 0u64;
     for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("read_bytes:") {
+        if let Some(rest) = line.strip_prefix("rchar:") {
+            rc = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("wchar:") {
+            wc = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("read_bytes:") {
             r = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("write_bytes:") {
             w = rest.trim().parse().unwrap_or(0);
         }
     }
-    Some((r, w))
+    Some((rc, wc, r, w))
+}
+
+fn read_active_net_socket_inodes() -> std::collections::HashSet<u64> {
+    let mut set = std::collections::HashSet::with_capacity(256);
+    for path in ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"] {
+        let Ok(txt) = fs::read_to_string(path) else {
+            continue;
+        };
+        for line in txt.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if let Some(inode_s) = cols.get(9) {
+                if let Ok(inode) = inode_s.parse::<u64>() {
+                    if inode > 0 {
+                        set.insert(inode);
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+fn read_proc_gpu_and_sockets(
+    pid: i32,
+    active_net_inodes: &std::collections::HashSet<u64>,
+) -> (u64, u32) {
+    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return (0, 0);
+    };
+    let mut total_gpu_ns = 0u64;
+    let mut seen_drm_clients: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut net_sockets = 0u32;
+
+    for entry in rd.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(t_str) = target.to_str() else {
+            continue;
+        };
+        if let Some(rest) = t_str.strip_prefix("socket:[") {
+            if let Some(num) = rest.strip_suffix(']') {
+                if let Ok(inode) = num.parse::<u64>() {
+                    if active_net_inodes.contains(&inode) {
+                        net_sockets = net_sockets.saturating_add(1);
+                    }
+                }
+            }
+        } else if t_str.starts_with("/dev/dri/") {
+            let fd_name = entry.file_name();
+            let Some(fd_s) = fd_name.to_str() else {
+                continue;
+            };
+            if let Ok(info) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_s}")) {
+                let mut client_id: Option<u64> = None;
+                let mut eng_sum = 0u64;
+                for line in info.lines() {
+                    if let Some(v) = line.strip_prefix("drm-client-id:") {
+                        client_id = v.trim().parse::<u64>().ok();
+                    } else if line.starts_with("drm-engine-") {
+                        if let Some((_, val)) = line.split_once(':') {
+                            if let Some(num) = val.split_whitespace().next() {
+                                if let Ok(ns) = num.parse::<u64>() {
+                                    eng_sum = eng_sum.saturating_add(ns);
+                                }
+                            }
+                        }
+                    }
+                }
+                if eng_sum > 0 {
+                    let unique = match client_id {
+                        Some(cid) => seen_drm_clients.insert(cid),
+                        None => true,
+                    };
+                    if unique {
+                        total_gpu_ns = total_gpu_ns.saturating_add(eng_sum);
+                    }
+                }
+            }
+        }
+    }
+    (total_gpu_ns, net_sockets)
 }
 
 fn load_uid_map() -> HashMap<u32, String> {
