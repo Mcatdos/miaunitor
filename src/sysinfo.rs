@@ -37,10 +37,31 @@ pub struct CpuSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct ZramInfo {
     pub present: bool,
+    pub algorithm: String,
+    pub disksize_bytes: u64,
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
     pub orig_bytes: u64,
     pub compr_bytes: u64,
     pub mem_used_bytes: u64,
     pub ratio: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ZswapInfo {
+    pub enabled: bool,
+    pub compressor: String,
+    pub max_pool_pct: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SwapDeviceInfo {
+    pub name: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
+    pub priority: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,9 +73,12 @@ pub struct MemSnapshot {
     pub buffers_bytes: u64,
     pub swap_total_bytes: u64,
     pub swap_used_bytes: u64,
+    pub swap_avail_bytes: u64,
     pub used_pct: f64,
     pub swap_pct: f64,
     pub zram: ZramInfo,
+    pub zswap: ZswapInfo,
+    pub swap_devices: Vec<SwapDeviceInfo>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1000,6 +1024,7 @@ fn read_mem_snapshot() -> MemSnapshot {
     }
     m.used_bytes = m.total_bytes.saturating_sub(m.available_bytes);
     m.swap_used_bytes = m.swap_total_bytes.saturating_sub(swap_free);
+    m.swap_avail_bytes = swap_free;
     if m.total_bytes > 0 {
         m.used_pct = (m.used_bytes as f64 / m.total_bytes as f64 * 100.0).clamp(0.0, 100.0);
     }
@@ -1007,25 +1032,90 @@ fn read_mem_snapshot() -> MemSnapshot {
         m.swap_pct = (m.swap_used_bytes as f64 / m.swap_total_bytes as f64 * 100.0).clamp(0.0, 100.0);
     }
 
-    // ZRAM real compression stats (/sys/block/zram0/mm_stat)
-    if let Ok(z) = fs::read_to_string("/sys/block/zram0/mm_stat") {
-        let nums: Vec<u64> = z
-            .split_whitespace()
-            .filter_map(|w| w.parse::<u64>().ok())
-            .collect();
-        if nums.len() >= 3 && nums[0] > 0 {
-            let orig = nums[0];
-            let compr = nums[1].max(1);
-            let mem_used = nums[2];
-            m.zram = ZramInfo {
-                present: true,
-                orig_bytes: orig,
-                compr_bytes: compr,
-                mem_used_bytes: mem_used,
-                ratio: orig as f64 / compr as f64,
-            };
+    // Parse /proc/swaps for every swap device (/dev/zram0, /swap/swapfile, etc.)
+    let mut zram_swap_used = 0u64;
+    let mut zram_swap_size = 0u64;
+    if let Ok(swaps_txt) = fs::read_to_string("/proc/swaps") {
+        for line in swaps_txt.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 5 {
+                let name = cols[0].to_string();
+                let kind = cols[1].to_string();
+                let size_b = cols[2].parse::<u64>().unwrap_or(0) * 1024;
+                let used_b = cols[3].parse::<u64>().unwrap_or(0) * 1024;
+                let prio = cols[4].parse::<i32>().unwrap_or(0);
+                if name.contains("zram0") {
+                    zram_swap_size = size_b;
+                    zram_swap_used = used_b;
+                }
+                m.swap_devices.push(SwapDeviceInfo {
+                    name,
+                    kind,
+                    size_bytes: size_b,
+                    used_bytes: used_b,
+                    avail_bytes: size_b.saturating_sub(used_b),
+                    priority: prio,
+                });
+            }
         }
     }
+
+    // ZRAM real compression stats (/sys/block/zram0/mm_stat + disksize + comp_algorithm)
+    let disksize = read_u64_file("/sys/block/zram0/disksize").unwrap_or(zram_swap_size);
+    if disksize > 0 {
+        let algo = fs::read_to_string("/sys/block/zram0/comp_algorithm")
+            .ok()
+            .and_then(|s| {
+                s.split_whitespace()
+                    .find(|w| w.starts_with('[') && w.ends_with(']'))
+                    .map(|w| w.trim_matches(|c| c == '[' || c == ']').to_string())
+            })
+            .unwrap_or_else(|| "zstd".into());
+        let (orig, compr, mem_used) = if let Ok(z) = fs::read_to_string("/sys/block/zram0/mm_stat") {
+            let nums: Vec<u64> = z
+                .split_whitespace()
+                .filter_map(|w| w.parse::<u64>().ok())
+                .collect();
+            if nums.len() >= 3 {
+                (nums[0], nums[1].max(1), nums[2])
+            } else {
+                (0, 1, 0)
+            }
+        } else {
+            (0, 1, 0)
+        };
+        let used = if zram_swap_used > 0 { zram_swap_used } else { orig };
+        let ratio = if orig > 0 {
+            orig as f64 / compr.max(1) as f64
+        } else {
+            1.0
+        };
+        m.zram = ZramInfo {
+            present: true,
+            algorithm: algo,
+            disksize_bytes: disksize,
+            used_bytes: used,
+            avail_bytes: disksize.saturating_sub(used),
+            orig_bytes: orig,
+            compr_bytes: compr,
+            mem_used_bytes: mem_used,
+            ratio,
+        };
+    }
+
+    // ZSwap kernel module parameters (/sys/module/zswap/parameters/)
+    let zswap_enabled = fs::read_to_string("/sys/module/zswap/parameters/enabled")
+        .map(|s| s.trim().eq_ignore_ascii_case("Y") || s.trim() == "1")
+        .unwrap_or(false);
+    let zswap_comp = fs::read_to_string("/sys/module/zswap/parameters/compressor")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "zstd".into());
+    let zswap_pool = read_u32_file("/sys/module/zswap/parameters/max_pool_percent").unwrap_or(20);
+    m.zswap = ZswapInfo {
+        enabled: zswap_enabled,
+        compressor: zswap_comp,
+        max_pool_pct: zswap_pool,
+    };
     m
 }
 

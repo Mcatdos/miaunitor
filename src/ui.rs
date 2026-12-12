@@ -536,6 +536,17 @@ fn build_overview_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
     hero_grid.attach(&bat_card, 3, 0, 1, 1);
     vbox.append(&hero_grid);
 
+    // Dedicated ZRAM / ZSwap & Swap Availability Card right in Overview!
+    let zswap_card = make_glass_card("Memoria Comprimida (ZRAM / ZSwap) y Swap Disponible");
+    let zswap_summary = gtk4::Label::new(Some("Leyendo ZRAM / ZSwap..."));
+    zswap_summary.add_css_class("hero-stat");
+    zswap_summary.set_halign(gtk4::Align::Start);
+    zswap_summary.set_wrap(true);
+    let zswap_bars = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    zswap_card.append(&zswap_summary);
+    zswap_card.append(&zswap_bars);
+    vbox.append(&zswap_card);
+
     // 2x2 Live Charts Grid
     let charts_grid = gtk4::Grid::new();
     charts_grid.set_column_spacing(12);
@@ -676,22 +687,101 @@ fn build_overview_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
         ));
 
         ram_sub1.set_text(&format!(
-            "{} / {}",
+            "{} / {} (Disp. {})",
             format_bytes(s.mem.used_bytes),
-            format_bytes(s.mem.total_bytes)
+            format_bytes(s.mem.total_bytes),
+            format_bytes(s.mem.available_bytes)
         ));
         if s.mem.zram.present {
             ram_sub2.set_text(&format!(
-                "Swap {} · ZRAM {:.2}×",
-                format_bytes(s.mem.swap_used_bytes),
-                s.mem.zram.ratio
+                "ZRAM {} libre · Swap {} libre",
+                format_bytes(s.mem.zram.avail_bytes),
+                format_bytes(s.mem.swap_avail_bytes)
             ));
         } else {
             ram_sub2.set_text(&format!(
-                "Caché {} · Swap {}",
+                "Caché {} · Swap {} libre",
                 format_bytes(s.mem.cached_bytes),
-                format_bytes(s.mem.swap_used_bytes)
+                format_bytes(s.mem.swap_avail_bytes)
             ));
+        }
+
+        // Update ZRAM / ZSwap & Swap availability card
+        {
+            let zstatus = if s.mem.zswap.enabled {
+                format!(
+                    "ZSwap activo ({}, pool máx {}%)",
+                    s.mem.zswap.compressor, s.mem.zswap.max_pool_pct
+                )
+            } else if s.mem.zram.present {
+                format!(
+                    "ZRAM activo ({} · ratio {:.2}×)  ·  ZSwap kernel: inactivo",
+                    s.mem.zram.algorithm, s.mem.zram.ratio
+                )
+            } else {
+                "Sin ZRAM ni ZSwap activos".into()
+            };
+            zswap_summary.set_text(&format!(
+                "Swap total disponible: {} de {} (usado: {})  ·  {}",
+                format_bytes(s.mem.swap_avail_bytes),
+                format_bytes(s.mem.swap_total_bytes),
+                format_bytes(s.mem.swap_used_bytes),
+                zstatus
+            ));
+
+            clear_box(&zswap_bars);
+            if s.mem.zram.present {
+                let z = &s.mem.zram;
+                let frac = if z.disksize_bytes > 0 {
+                    (z.used_bytes as f64 / z.disksize_bytes as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                zswap_bars.append(&make_kv_bar_row(
+                    &format!(
+                        "ZRAM en RAM (/dev/zram0 · {} · {} → {} reales, {:.2}×)",
+                        z.algorithm,
+                        format_bytes(z.orig_bytes),
+                        format_bytes(z.mem_used_bytes),
+                        z.ratio
+                    ),
+                    &format!(
+                        "Usado {} · Disponible {} / {}",
+                        format_bytes(z.used_bytes),
+                        format_bytes(z.avail_bytes),
+                        format_bytes(z.disksize_bytes)
+                    ),
+                    frac,
+                    if frac > 0.88 { "bar-pink" } else { "bar-violet" },
+                ));
+            }
+            for dev in &s.mem.swap_devices {
+                if dev.name.contains("zram0") {
+                    continue;
+                }
+                let frac = if dev.size_bytes > 0 {
+                    (dev.used_bytes as f64 / dev.size_bytes as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                zswap_bars.append(&make_kv_bar_row(
+                    &format!("Swap {} ({} · prio {})", dev.name, dev.kind, dev.priority),
+                    &format!(
+                        "Usado {} · Disponible {} / {}",
+                        format_bytes(dev.used_bytes),
+                        format_bytes(dev.avail_bytes),
+                        format_bytes(dev.size_bytes)
+                    ),
+                    frac,
+                    "bar-amber",
+                ));
+            }
+            if !s.mem.zram.present && s.mem.swap_devices.is_empty() {
+                let empty = gtk4::Label::new(Some("No hay dispositivos swap configurados."));
+                empty.add_css_class("muted-label");
+                empty.set_halign(gtk4::Align::Start);
+                zswap_bars.append(&empty);
+            }
         }
 
         if s.gpu.available {
