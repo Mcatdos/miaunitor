@@ -1,0 +1,49 @@
+name: Build Miaunitor (Arch / CachyOS)
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+jobs:
+  build-arch-x86_64:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build dependencies (Arch / CachyOS ABI)
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel rust cargo pkgconf git gtk4
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arch-miaunitor-cargo-${{ hashFiles('Cargo.toml') }}
+          restore-keys: |
+            arch-miaunitor-cargo-
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package binary
+        run: |
+          mkdir -p dist
+          cp target/release/miaunitor dist/miaunitor
+          cp assets/miaunitor.svg dist/miaunitor.svg
+          chmod +x dist/miaunitor
+          ls -lh dist/miaunitor
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: miaunitor-arch-x86_64
+          path: dist/
+          retention-days: 30
