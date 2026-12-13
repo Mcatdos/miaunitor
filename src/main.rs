@@ -1,4 +1,5 @@
 mod charts;
+mod icons;
 mod sysinfo;
 mod ui;
 

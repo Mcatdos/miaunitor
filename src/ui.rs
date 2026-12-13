@@ -1,4 +1,5 @@
 use crate::charts::{draw_area_chart, draw_cat_emblem, draw_donut_gauge};
+use crate::icons::{make_icon_image, IconResolver};
 use crate::sysinfo::{
     control_user_service, format_bytes, format_rate, format_uptime, inspect_process,
     list_systemd_services, read_service_logs, send_signal, set_process_nice, state_label,
@@ -37,6 +38,7 @@ enum ProcFilter {
 struct AppModel {
     collector: SystemCollector,
     snapshot: SystemSnapshot,
+    icons: Rc<IconResolver>,
     paused: bool,
     refresh_ms: u64,
     pulse_phase: f64,
@@ -72,10 +74,12 @@ impl AppModel {
 pub fn build_main_window(app: &gtk4::Application) -> gtk4::ApplicationWindow {
     let mut collector = SystemCollector::new();
     let initial = collector.collect();
+    let icons = Rc::new(IconResolver::new());
 
     let model = Rc::new(RefCell::new(AppModel {
         collector,
         snapshot: initial,
+        icons,
         paused: false,
         refresh_ms: 1000,
         pulse_phase: 0.0,
@@ -365,14 +369,17 @@ pub fn build_main_window(app: &gtk4::Application) -> gtk4::ApplicationWindow {
     // Initial render
     refresh_ui(false);
 
-    // Smooth cat pulse animation (12 FPS lightweight)
+    // Smooth cat pulse animation (12 FPS lightweight; pauses when hidden & uses weak ref)
     {
         let m = model.clone();
-        let la = logo_area.clone();
+        let la_w = logo_area.downgrade();
         let w_weak = win.downgrade();
         glib::timeout_add_local(Duration::from_millis(85), move || {
-            if w_weak.upgrade().is_none() {
+            let (Some(w), Some(la)) = (w_weak.upgrade(), la_w.upgrade()) else {
                 return glib::ControlFlow::Break;
+            };
+            if !w.is_visible() {
+                return glib::ControlFlow::Continue;
             }
             {
                 let mut mm = m.borrow_mut();
@@ -843,6 +850,7 @@ fn build_overview_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
         c_net_area.queue_draw();
         c_disk_area.queue_draw();
 
+        let icons = mm.icons.clone();
         // Update Top 5 CPU
         clear_box(&top_cpu_list);
         let mut by_cpu = s.processes.clone();
@@ -852,7 +860,9 @@ fn build_overview_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         for p in by_cpu.iter().take(5) {
-            let row = make_kv_bar_row(
+            let ic = icons.icon_for_process(&p.name, &p.cmdline, &p.cgroup_app);
+            let row = make_kv_bar_row_icon(
+                &ic,
                 &format!("{}  (PID {})", p.name, p.pid),
                 &format!("{:.1}%", p.cpu_pct),
                 (p.cpu_pct / 100.0).clamp(0.0, 1.0),
@@ -875,7 +885,14 @@ fn build_overview_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
             } else {
                 String::new()
             };
-            let row = make_kv_bar_row(
+            let sample_p = g
+                .pids
+                .first()
+                .and_then(|pid| s.processes.iter().find(|p| p.pid == *pid))
+                .map(|p| (p.name.as_str(), p.cmdline.as_str()));
+            let ic = icons.icon_for_app(&g.display_name, &g.cgroup_path, sample_p);
+            let row = make_kv_bar_row_icon(
+                &ic,
                 &format!("{}{}", g.display_name, suffix),
                 &format_bytes(mem),
                 frac,
@@ -1114,13 +1131,17 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 .collect();
             kids.sort_by(|a, b| b.rss_bytes.cmp(&a.rss_bytes));
 
+            let icons = mm.icons.clone();
             for p in kids {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.add_css_class("child-proc-row");
 
+                let ic_name = icons.icon_for_process(&p.name, &p.cmdline, &p.cgroup_app);
+                let ic_img = make_icon_image(&ic_name, 16);
+
                 let name_l = gtk4::Label::new(Some(&format!("{} (PID {})", p.name, p.pid)));
                 name_l.set_halign(gtk4::Align::Start);
-                name_l.set_size_request(230, -1);
+                name_l.set_size_request(210, -1);
                 name_l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
                 let cpu_l = gtk4::Label::new(Some(&format!("CPU {:.1}%", p.cpu_pct)));
@@ -1147,6 +1168,7 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                     Err(e) => sl_c.set_text(&format!("Error al terminar PID {pid_k}: {e}")),
                 });
 
+                row.append(&ic_img);
                 row.append(&name_l);
                 row.append(&cpu_l);
                 row.append(&ram_l);
@@ -1170,14 +1192,24 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
             }
             rk.borrow_mut().clear();
 
-            let (q, sel_key, sort_col, sort_desc, mut groups) = {
+            let (q, sel_key, sort_col, sort_desc, mut groups, icons, proc_lookup) = {
                 let mm = m.borrow();
+                let mut map: HashMap<i32, (String, String)> = HashMap::new();
+                for g in &mm.snapshot.app_groups {
+                    if let Some(&first_pid) = g.pids.first() {
+                        if let Some(p) = mm.snapshot.processes.iter().find(|p| p.pid == first_pid) {
+                            map.insert(first_pid, (p.name.clone(), p.cmdline.clone()));
+                        }
+                    }
+                }
                 (
                     mm.app_search.to_lowercase(),
                     mm.selected_app_key.clone(),
                     mm.app_sort_col,
                     mm.app_sort_desc,
                     mm.snapshot.app_groups.clone(),
+                    mm.icons.clone(),
+                    map,
                 )
             };
 
@@ -1218,8 +1250,16 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 {
                     continue;
                 }
-                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row_box.add_css_class("data-row");
+
+                let sample_p = g
+                    .pids
+                    .first()
+                    .and_then(|pid| proc_lookup.get(pid))
+                    .map(|(n, c)| (n.as_str(), c.as_str()));
+                let ic_name = icons.icon_for_app(&g.display_name, &g.cgroup_path, sample_p);
+                let ic_img = make_icon_image(&ic_name, 22);
 
                 let name = gtk4::Label::new(Some(&g.display_name));
                 name.set_halign(gtk4::Align::Start);
@@ -1266,6 +1306,7 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 io_lbl.set_xalign(1.0);
                 io_lbl.add_css_class("muted-label");
 
+                row_box.append(&ic_img);
                 row_box.append(&name);
                 row_box.append(&procs);
                 row_box.append(&cpu);
@@ -1575,10 +1616,19 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
     action_bar.append(&action_msg);
     insp_card.append(&action_bar);
 
+    let insp_header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let insp_icon = gtk4::Image::from_icon_name("application-x-executable");
+    insp_icon.set_pixel_size(26);
+    insp_icon.set_valign(gtk4::Align::Center);
+    insp_icon.set_visible(false);
+
     let insp_mem = gtk4::Label::new(Some("Selecciona un proceso arriba para ver su mapa de memoria (PSS/Private_Dirty), rutas y comando."));
     insp_mem.add_css_class("mono-violet");
     insp_mem.set_halign(gtk4::Align::Start);
+    insp_mem.set_hexpand(true);
     insp_mem.set_selectable(true);
+    insp_header_row.append(&insp_icon);
+    insp_header_row.append(&insp_mem);
 
     let insp_paths = gtk4::Label::new(Some(""));
     insp_paths.add_css_class("muted-label");
@@ -1593,7 +1643,7 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
     insp_cmd.set_selectable(true);
 
     let insp_scroll_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    insp_scroll_box.append(&insp_mem);
+    insp_scroll_box.append(&insp_header_row);
     insp_scroll_box.append(&insp_paths);
     insp_scroll_box.append(&insp_cmd);
     let insp_scroll = gtk4::ScrolledWindow::builder()
@@ -1608,24 +1658,37 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
 
     let refresh_inspector: Rc<dyn Fn()> = {
         let m = model.clone();
+        let iic = insp_icon.clone();
         let im = insp_mem.clone();
         let ip = insp_paths.clone();
         let ic = insp_cmd.clone();
         Rc::new(move || {
             let sel = m.borrow().selected_pid;
             let Some(pid) = sel else {
+                iic.set_visible(false);
                 im.set_text("Selecciona un proceso arriba para ver su desglose smaps_rollup, FDs y comando.");
                 ip.set_text("");
                 ic.set_text("");
                 return;
             };
-            let proc_snap = m
-                .borrow()
-                .snapshot
-                .processes
-                .iter()
-                .find(|p| p.pid == pid)
-                .cloned();
+            let (proc_snap, icons) = {
+                let mm = m.borrow();
+                (
+                    mm.snapshot.processes.iter().find(|p| p.pid == pid).cloned(),
+                    mm.icons.clone(),
+                )
+            };
+            if let Some(ref p) = proc_snap {
+                let ic_name = icons.icon_for_process(&p.name, &p.cmdline, &p.cgroup_app);
+                if std::path::Path::new(&ic_name).is_file() {
+                    iic.set_from_file(Some(&ic_name));
+                } else {
+                    iic.set_icon_name(Some(&ic_name));
+                }
+                iic.set_visible(true);
+            } else {
+                iic.set_visible(false);
+            }
             if let Some(d) = inspect_process(pid) {
                 let extra = proc_snap
                     .map(|p| {
@@ -1756,10 +1819,14 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
 
             cl.set_text(&format!("{} procesos", display_rows.len()));
 
+            let icons = m.borrow().icons.clone();
             let mut row_to_select: Option<i32> = None;
             for (idx, (prefix, p)) in display_rows.iter().enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 row.add_css_class("data-row");
+
+                let ic_name = icons.icon_for_process(&p.name, &p.cmdline, &p.cgroup_app);
+                let ic_img = make_icon_image(&ic_name, 18);
 
                 let title_str = if prefix.is_empty() {
                     format!("{}  [{}]", p.name, p.state)
@@ -1825,6 +1892,7 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 usr_l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 usr_l.add_css_class("muted-label");
 
+                row.append(&ic_img);
                 row.append(&name_l);
                 row.append(&pid_l);
                 row.append(&cpu_l);
@@ -2747,8 +2815,31 @@ fn make_chart_card(title: &str, height: i32) -> (gtk4::Box, gtk4::DrawingArea, g
 }
 
 fn make_kv_bar_row(left: &str, right: &str, fraction: f64, bar_class: &str) -> gtk4::Box {
+    make_kv_bar_row_opt_icon(None, left, right, fraction, bar_class)
+}
+
+fn make_kv_bar_row_icon(
+    icon_name: &str,
+    left: &str,
+    right: &str,
+    fraction: f64,
+    bar_class: &str,
+) -> gtk4::Box {
+    make_kv_bar_row_opt_icon(Some(icon_name), left, right, fraction, bar_class)
+}
+
+fn make_kv_bar_row_opt_icon(
+    icon_name: Option<&str>,
+    left: &str,
+    right: &str,
+    fraction: f64,
+    bar_class: &str,
+) -> gtk4::Box {
     let wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    if let Some(ic) = icon_name {
+        top.append(&make_icon_image(ic, 16));
+    }
     let l = gtk4::Label::new(Some(left));
     l.set_halign(gtk4::Align::Start);
     l.set_hexpand(true);
