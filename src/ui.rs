@@ -11,6 +11,8 @@ use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,11 +38,13 @@ enum ProcFilter {
 }
 
 struct AppModel {
-    collector: SystemCollector,
+    history: HistoryBuffers,
     snapshot: SystemSnapshot,
     icons: Rc<IconResolver>,
     paused: bool,
+    paused_atomic: Arc<AtomicBool>,
     refresh_ms: u64,
+    refresh_ms_atomic: Arc<AtomicU64>,
     pulse_phase: f64,
     active_page: String,
 
@@ -67,21 +71,57 @@ struct AppModel {
 
 impl AppModel {
     fn history(&self) -> &HistoryBuffers {
-        &self.collector.history
+        &self.history
     }
 }
 
 pub fn build_main_window(app: &gtk4::Application) -> gtk4::ApplicationWindow {
     let mut collector = SystemCollector::new();
     let initial = collector.collect();
+    let initial_history = collector.history.clone();
     let icons = Rc::new(IconResolver::new());
 
+    let paused_atomic = Arc::new(AtomicBool::new(false));
+    let refresh_ms_atomic = Arc::new(AtomicU64::new(1000));
+    let stop_atomic = Arc::new(AtomicBool::new(false));
+    let latest_slot: Arc<Mutex<Option<(SystemSnapshot, HistoryBuffers)>>> =
+        Arc::new(Mutex::new(None));
+
+    // Dedicated background telemetry thread: scans /proc, /sys, DRM fdinfo, hwmon, and mounts
+    // completely OFF the GTK4 UI thread so scrolling & clicking stay locked at 60 FPS!
+    {
+        let paused_bg = paused_atomic.clone();
+        let refresh_bg = refresh_ms_atomic.clone();
+        let stop_bg = stop_atomic.clone();
+        let slot_bg = latest_slot.clone();
+        std::thread::spawn(move || {
+            let mut waited_ms = 0u64;
+            while !stop_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(100));
+                if paused_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+                waited_ms += 100;
+                let target = refresh_bg.load(Ordering::Acquire).max(250);
+                if waited_ms < target {
+                    continue;
+                }
+                waited_ms = 0;
+                let snap = collector.collect();
+                let hist = collector.history.clone();
+                *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some((snap, hist));
+            }
+        });
+    }
+
     let model = Rc::new(RefCell::new(AppModel {
-        collector,
+        history: initial_history,
         snapshot: initial,
         icons,
         paused: false,
+        paused_atomic,
         refresh_ms: 1000,
+        refresh_ms_atomic,
         pulse_phase: 0.0,
         active_page: "overview".into(),
         app_search: String::new(),
@@ -243,6 +283,7 @@ pub fn build_main_window(app: &gtk4::Application) -> gtk4::ApplicationWindow {
         pause_btn.connect_clicked(move |b| {
             let mut mm = m.borrow_mut();
             mm.paused = !mm.paused;
+            mm.paused_atomic.store(mm.paused, Ordering::Release);
             if mm.paused {
                 b.set_label("▶ Reanudar");
                 b.add_css_class("chip-active");
@@ -265,6 +306,7 @@ pub fn build_main_window(app: &gtk4::Application) -> gtk4::ApplicationWindow {
                 2000 => 5000,
                 _ => 500,
             };
+            mm.refresh_ms_atomic.store(mm.refresh_ms, Ordering::Release);
             b.set_label(&format!("{:.1}s", mm.refresh_ms as f64 / 1000.0));
         });
     }
@@ -391,35 +433,37 @@ pub fn build_main_window(app: &gtk4::Application) -> gtk4::ApplicationWindow {
         });
     }
 
-    // Periodic telemetry collection loop respecting dynamic refresh_ms + Pause
+    // Stop background collector thread & break callback slot cleanly when window closes
+    {
+        let stop_d = stop_atomic.clone();
+        let cb_d = on_page_switched.clone();
+        win.connect_destroy(move |_| {
+            stop_d.store(true, Ordering::Release);
+            *cb_d.borrow_mut() = None;
+        });
+    }
+
+    // Consume latest background telemetry snapshot on the UI thread (0ms blocking I/O!)
     {
         let m = model.clone();
         let r = refresh_ui.clone();
-        let elapsed_ms = Rc::new(Cell::new(0u64));
+        let slot_ui = latest_slot;
+        let stop_ui = stop_atomic;
         let trim_counter = Rc::new(Cell::new(0u32));
         let w_weak = win.downgrade();
-        glib::timeout_add_local(Duration::from_millis(250), move || {
+        glib::timeout_add_local(Duration::from_millis(120), move || {
             if w_weak.upgrade().is_none() {
+                stop_ui.store(true, Ordering::Release);
                 return glib::ControlFlow::Break;
             }
-            let (paused, target_ms) = {
-                let mm = m.borrow();
-                (mm.paused, mm.refresh_ms)
+            let ready = slot_ui.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some((snap, hist)) = ready else {
+                return glib::ControlFlow::Continue;
             };
-            if paused {
-                return glib::ControlFlow::Continue;
-            }
-            let next_el = elapsed_ms.get() + 250;
-            if next_el < target_ms {
-                elapsed_ms.set(next_el);
-                return glib::ControlFlow::Continue;
-            }
-            elapsed_ms.set(0);
-
             {
                 let mut mm = m.borrow_mut();
-                let snap = mm.collector.collect();
                 mm.snapshot = snap;
+                mm.history = hist;
             }
             r(false);
 
@@ -2580,16 +2624,11 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
 
     let visible_units: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
 
-    let update: Rc<dyn Fn(bool)> = {
+    let render_services_list: Rc<dyn Fn()> = {
         let m = model.clone();
         let lb = list_box.clone();
         let vu = visible_units.clone();
-        Rc::new(move |reload_from_systemd: bool| {
-            let user_scope = m.borrow().svc_user_scope;
-            if reload_from_systemd || m.borrow().services.is_empty() {
-                let svcs = list_systemd_services(user_scope);
-                m.borrow_mut().services = svcs;
-            }
+        Rc::new(move || {
             while let Some(c) = lb.first_child() {
                 lb.remove(&c);
             }
@@ -2642,18 +2681,81 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
         })
     };
 
+    let svc_req_gen = Rc::new(Cell::new(0u64));
+    let update: Rc<dyn Fn(bool)> = {
+        let m = model.clone();
+        let render = render_services_list.clone();
+        let gen_c = svc_req_gen.clone();
+        let msg_c = svc_msg.clone();
+        Rc::new(move |reload_from_systemd: bool| {
+            let (user_scope, is_empty) = {
+                let mm = m.borrow();
+                (mm.svc_user_scope, mm.services.is_empty())
+            };
+            if reload_from_systemd || is_empty {
+                let my_gen = gen_c.get().wrapping_add(1);
+                gen_c.set(my_gen);
+                msg_c.set_text("Cargando servicios...");
+                let (tx, rx) = std::sync::mpsc::channel::<Vec<ServiceInfo>>();
+                std::thread::spawn(move || {
+                    let _ = tx.send(list_systemd_services(user_scope));
+                });
+                let m2 = m.clone();
+                let r2 = render.clone();
+                let g2 = gen_c.clone();
+                let msg2 = msg_c.downgrade();
+                glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
+                    Ok(svcs) => {
+                        if g2.get() == my_gen {
+                            m2.borrow_mut().services = svcs;
+                            if let Some(l) = msg2.upgrade() {
+                                l.set_text("");
+                            }
+                            r2();
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(_) => glib::ControlFlow::Break,
+                });
+            } else {
+                render();
+            }
+        })
+    };
+
     {
         let m = model.clone();
         let vu = visible_units.clone();
         let lv = log_view.clone();
+        let log_gen = Rc::new(Cell::new(0u64));
         list_box.connect_row_selected(move |_lb, row_opt| {
             if let Some(r) = row_opt {
                 let i = r.index() as usize;
                 if let Some(unit) = vu.borrow().get(i).cloned() {
                     let user_scope = m.borrow().svc_user_scope;
                     m.borrow_mut().selected_service = Some(unit.clone());
-                    let logs = read_service_logs(&unit, user_scope);
-                    lv.buffer().set_text(&logs);
+                    let my_gen = log_gen.get().wrapping_add(1);
+                    log_gen.set(my_gen);
+                    lv.buffer().set_text("Cargando registros...");
+                    let (tx, rx) = std::sync::mpsc::channel::<String>();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(read_service_logs(&unit, user_scope));
+                    });
+                    let lv_w = lv.downgrade();
+                    let lg2 = log_gen.clone();
+                    glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
+                        Ok(logs) => {
+                            if lg2.get() == my_gen {
+                                if let Some(v) = lv_w.upgrade() {
+                                    v.buffer().set_text(&logs);
+                                }
+                            }
+                            glib::ControlFlow::Break
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                        Err(_) => glib::ControlFlow::Break,
+                    });
                 }
             }
         });
@@ -2714,13 +2816,32 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
                 msg.set_text("Selecciona un servicio primero.");
                 return;
             };
-            match control_user_service(&unit, act) {
-                Ok(()) => {
-                    msg.set_text(&format!("'{act}' aplicado a {unit}"));
-                    upd(true);
+            msg.set_text(&format!("Aplicando '{act}' a {unit}..."));
+            let unit_bg = unit.clone();
+            let act_s = act.to_string();
+            let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+            std::thread::spawn(move || {
+                let _ = tx.send(control_user_service(&unit_bg, &act_s));
+            });
+            let msg_w = msg.downgrade();
+            let upd2 = upd.clone();
+            glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
+                Ok(Ok(())) => {
+                    if let Some(l) = msg_w.upgrade() {
+                        l.set_text(&format!("'{act}' aplicado a {unit}"));
+                    }
+                    upd2(true);
+                    glib::ControlFlow::Break
                 }
-                Err(e) => msg.set_text(&format!("Error: {e}")),
-            }
+                Ok(Err(e)) => {
+                    if let Some(l) = msg_w.upgrade() {
+                        l.set_text(&format!("Error: {e}"));
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(_) => glib::ControlFlow::Break,
+            });
         });
     }
 
@@ -2909,6 +3030,12 @@ window.miaunitor-window {
     background: rgba(11, 14, 24, 0.72);
     backdrop-filter: blur(26px);
     color: rgba(244, 247, 255, 0.95);
+}
+
+scrollbar slider {
+    min-width: 6px;
+    min-height: 6px;
+    margin: 0px;
 }
 
 .glass-root {

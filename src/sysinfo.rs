@@ -305,6 +305,8 @@ pub struct SystemCollector {
     prev_proc_gpu_ns: HashMap<i32, u64>,
     prev_net: HashMap<String, (u64, u64)>,
     prev_disk: HashMap<String, (u64, u64, u64)>, // read_sec, write_sec, ios
+    cached_mounts: Vec<MountSnapshot>,
+    mounts_tick: u32,
     prev_rc6_ms: Option<u64>,
     prev_time: Instant,
     uid_map: HashMap<u32, String>,
@@ -340,6 +342,8 @@ impl SystemCollector {
             prev_proc_gpu_ns: HashMap::new(),
             prev_net: read_raw_net_dev(),
             prev_disk: read_raw_diskstats(),
+            cached_mounts: Vec::new(),
+            mounts_tick: 0,
             prev_rc6_ms: read_intel_rc6_ms(),
             prev_time: Instant::now(),
             uid_map,
@@ -470,8 +474,12 @@ impl SystemCollector {
         disks.sort_by(|a, b| a.name.cmp(&b.name));
         self.prev_disk = cur_disk;
 
-        // 6. Mounts
-        let mounts = read_mounts();
+        // 6. Mounts (refresh every 3 ticks — mounts rarely change, avoids statvfs spam at 0.5s!)
+        if self.cached_mounts.is_empty() || self.mounts_tick % 3 == 0 {
+            self.cached_mounts = read_mounts();
+        }
+        self.mounts_tick = self.mounts_tick.wrapping_add(1);
+        let mounts = self.cached_mounts.clone();
 
         // 7. Sensors & Battery
         let sensors = read_hwmon_sensors();
@@ -795,7 +803,11 @@ pub fn inspect_process(pid: i32) -> Option<ProcessDetail> {
 }
 
 /// Sends a POSIX signal to a PID (`SIGTERM`, `SIGKILL`, `SIGSTOP`, `SIGCONT`, `SIGHUP`).
+/// Rejects `pid <= 1` so `kill(0)` / `kill(-1)` / init can NEVER nuke the session!
 pub fn send_signal(pid: i32, sig: i32) -> Result<(), String> {
+    if pid <= 1 {
+        return Err(format!("PID protegido o inválido ({pid})"));
+    }
     let rc = unsafe { libc::kill(pid, sig) };
     if rc == 0 {
         Ok(())
@@ -806,6 +818,9 @@ pub fn send_signal(pid: i32, sig: i32) -> Result<(), String> {
 
 /// Changes process scheduling priority (`nice` value from -20 to 19).
 pub fn set_process_nice(pid: i32, nice: i32) -> Result<(), String> {
+    if pid <= 1 {
+        return Err(format!("PID protegido o inválido ({pid})"));
+    }
     let clamped = nice.clamp(-20, 19);
     let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, clamped) };
     if rc == 0 {
@@ -818,6 +833,7 @@ pub fn set_process_nice(pid: i32, nice: i32) -> Result<(), String> {
 /// Lists systemd services (`--user` or system).
 pub fn list_systemd_services(user_scope: bool) -> Vec<ServiceInfo> {
     let mut cmd = Command::new("systemctl");
+    cmd.env("LC_ALL", "C");
     if user_scope {
         cmd.arg("--user");
     }
@@ -864,6 +880,7 @@ pub fn list_systemd_services(user_scope: bool) -> Vec<ServiceInfo> {
 
 pub fn control_user_service(unit: &str, action: &str) -> Result<(), String> {
     let out = Command::new("systemctl")
+        .env("LC_ALL", "C")
         .args(["--user", action, unit])
         .output()
         .map_err(|e| e.to_string())?;
@@ -1494,8 +1511,11 @@ fn read_battery() -> BatterySnapshot {
 fn parse_proc_stat(s: &str) -> Option<(String, char, i32, u64, u64, i32, u32)> {
     let lp = s.find('(')?;
     let rp = s.rfind(')')?;
-    let comm = s[lp + 1..rp].to_string();
-    let rest: Vec<&str> = s[rp + 2..].split_whitespace().collect();
+    if rp <= lp {
+        return None;
+    }
+    let comm = s.get(lp + 1..rp)?.to_string();
+    let rest: Vec<&str> = s.get(rp + 2..)?.split_whitespace().collect();
     if rest.len() < 18 {
         return None;
     }

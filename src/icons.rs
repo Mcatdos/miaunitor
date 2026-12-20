@@ -138,11 +138,8 @@ impl IconResolver {
 }
 
 fn clean_cgroup_unit(unit: &str) -> String {
-    let s = unit
-        .strip_prefix("app-")
-        .unwrap_or(unit)
-        .strip_prefix("flatpak-")
-        .unwrap_or(unit);
+    let s = unit.strip_prefix("app-").unwrap_or(unit);
+    let s = s.strip_prefix("flatpak-").unwrap_or(s);
     let s = s
         .trim_end_matches(".scope")
         .trim_end_matches(".service");
