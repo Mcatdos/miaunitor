@@ -345,14 +345,19 @@ pub fn apply_kde_icon_theme() {
     }
     if let Some(display) = gdk::Display::default() {
         let it = gtk4::IconTheme::for_display(&display);
-        if !theme_name.is_empty() {
-            it.set_theme_name(Some(&theme_name));
-        }
+        let cur_paths = it.search_path();
+        let mut extra = vec![
+            PathBuf::from("/usr/share/icons"),
+            PathBuf::from("/usr/share/pixmaps"),
+        ];
         if let Some(home) = dirs::home_dir() {
-            it.add_search_path(home.join(".local/share/icons"));
+            extra.push(home.join(".local/share/icons"));
         }
-        it.add_search_path("/usr/share/icons");
-        it.add_search_path("/usr/share/pixmaps");
+        for p in extra {
+            if p.is_dir() && !cur_paths.iter().any(|c| c == &p) {
+                it.add_search_path(&p);
+            }
+        }
     }
 }
 
