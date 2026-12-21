@@ -26,12 +26,15 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: arch-miaunitor-cargo-${{ hashFiles('Cargo.toml') }}
+          key: arch-miaunitor-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             arch-miaunitor-cargo-
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
+
+      - name: Run unit tests
+        run: cargo test --release --locked
 
       - name: Package binary
         run: |

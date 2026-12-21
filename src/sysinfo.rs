@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -153,6 +154,8 @@ pub struct BatterySnapshot {
 #[derive(Clone, Debug)]
 pub struct ProcessInfo {
     pub pid: i32,
+    /// Kernel start time (clock ticks since boot). `(pid, start_time)` is unique, `pid` alone is not.
+    pub start_time: u64,
     pub ppid: i32,
     pub name: String,
     pub cmdline: String,
@@ -475,7 +478,7 @@ impl SystemCollector {
         self.prev_disk = cur_disk;
 
         // 6. Mounts (refresh every 3 ticks — mounts rarely change, avoids statvfs spam at 0.5s!)
-        if self.cached_mounts.is_empty() || self.mounts_tick % 3 == 0 {
+        if self.cached_mounts.is_empty() || self.mounts_tick.is_multiple_of(3) {
             self.cached_mounts = read_mounts();
         }
         self.mounts_tick = self.mounts_tick.wrapping_add(1);
@@ -625,11 +628,16 @@ impl SystemCollector {
                 continue;
             };
 
-            let stat_str = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let Some((comm, state, ppid, utime, stime, nice, num_threads)) = parse_proc_stat(&stat_str)
+            let Some(ProcStat {
+                comm,
+                state,
+                ppid,
+                utime,
+                stime,
+                nice,
+                threads: num_threads,
+                start_time,
+            }) = read_proc_stat(pid)
             else {
                 continue;
             };
@@ -652,7 +660,10 @@ impl SystemCollector {
             next_ticks.insert(pid, proc_ticks);
 
             // Parse /proc/<pid>/status for UID, VmRSS, VmSwap
-            let (uid, rss_kb, swap_kb) = read_proc_status(pid);
+            // (a process that exits between both reads is skipped instead of being shown as root)
+            let Some((uid, rss_kb, swap_kb)) = read_proc_status(pid) else {
+                continue;
+            };
             let user = self
                 .uid_map
                 .get(&uid)
@@ -709,6 +720,7 @@ impl SystemCollector {
 
             list.push(ProcessInfo {
                 pid,
+                start_time,
                 ppid,
                 name: comm,
                 cmdline,
@@ -778,7 +790,7 @@ pub fn inspect_process(pid: i32) -> Option<ProcessDetail> {
             }
         }
     } else {
-        let (_, r, s) = read_proc_status(pid);
+        let (_, r, s) = read_proc_status(pid).unwrap_or_default();
         rss_kb = r;
         swap_kb = s;
     }
@@ -802,13 +814,33 @@ pub fn inspect_process(pid: i32) -> Option<ProcessDetail> {
     })
 }
 
-/// Sends a POSIX signal to a PID (`SIGTERM`, `SIGKILL`, `SIGSTOP`, `SIGCONT`, `SIGHUP`).
-/// Rejects `pid <= 1` so `kill(0)` / `kill(-1)` / init can NEVER nuke the session!
-pub fn send_signal(pid: i32, sig: i32) -> Result<(), String> {
+/// Sends a POSIX signal to the exact process seen in a snapshot.
+/// Rejects `pid <= 1` so `kill(0)` / `kill(-1)` / init can NEVER nuke the session, and checks
+/// `start_time` so a PID recycled since the snapshot is never signalled by mistake.
+pub fn send_signal(pid: i32, start_time: u64, sig: i32) -> Result<(), String> {
     if pid <= 1 {
         return Err(format!("PID protegido o inválido ({pid})"));
     }
-    let rc = unsafe { libc::kill(pid, sig) };
+    // The pidfd pins the process *before* the identity check, so nothing can be recycled in between.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ESRCH) => format!("El proceso {pid} ya terminó"),
+            _ => err.to_string(),
+        });
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    verify_identity(pid, start_time)?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
     if rc == 0 {
         Ok(())
     } else {
@@ -816,17 +848,25 @@ pub fn send_signal(pid: i32, sig: i32) -> Result<(), String> {
     }
 }
 
-/// Changes process scheduling priority (`nice` value from -20 to 19).
-pub fn set_process_nice(pid: i32, nice: i32) -> Result<(), String> {
+/// Adds `delta` to the *live* nice value (clamped to -20..19) and returns the new value.
+pub fn adjust_process_nice(pid: i32, start_time: u64, delta: i32) -> Result<i32, String> {
     if pid <= 1 {
         return Err(format!("PID protegido o inválido ({pid})"));
     }
-    let clamped = nice.clamp(-20, 19);
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, clamped) };
+    let current = verify_identity(pid, start_time)?.nice;
+    let target = (current + delta).clamp(-20, 19);
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, target) };
     if rc == 0 {
-        Ok(())
+        Ok(target)
     } else {
         Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+fn verify_identity(pid: i32, start_time: u64) -> Result<ProcStat, String> {
+    match read_proc_stat(pid) {
+        Some(st) if st.start_time == start_time => Ok(st),
+        _ => Err(format!("El proceso {pid} ya terminó")),
     }
 }
 
@@ -881,7 +921,7 @@ pub fn list_systemd_services(user_scope: bool) -> Vec<ServiceInfo> {
 pub fn control_user_service(unit: &str, action: &str) -> Result<(), String> {
     let out = Command::new("systemctl")
         .env("LC_ALL", "C")
-        .args(["--user", action, unit])
+        .args(["--user", action, "--", unit])
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -896,7 +936,7 @@ pub fn read_service_logs(unit: &str, user_scope: bool) -> String {
     if user_scope {
         cmd.arg("--user");
     }
-    cmd.args(["-u", unit, "-n", "35", "--no-pager", "-o", "short-iso"]);
+    cmd.args(["-q", "-u", unit, "-n", "35", "--no-pager", "-o", "short-iso"]);
     match cmd.output() {
         Ok(o) => {
             let s = String::from_utf8_lossy(&o.stdout).to_string();
@@ -1255,16 +1295,7 @@ fn read_raw_diskstats() -> HashMap<String, (u64, u64, u64)> {
             continue;
         }
         let name = cols[2];
-        // Only whole disks (sda, sdb, nvme0n1, zram0), skip loop/dm/partitions like sda1
-        let is_whole = if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") {
-            name.chars().all(|c| c.is_ascii_alphabetic())
-        } else if name.starts_with("nvme") {
-            !name.contains('p')
-        } else if name.starts_with("zram") {
-            true
-        } else {
-            false
-        };
+        let is_whole = is_whole_disk(name);
         if !is_whole {
             continue;
         }
@@ -1275,6 +1306,42 @@ fn read_raw_diskstats() -> HashMap<String, (u64, u64, u64)> {
         map.insert(name.to_string(), (r_sec, w_sec, r_ios + w_ios));
     }
     map
+}
+
+/// Only whole disks (sda, nvme0n1, mmcblk0, zram0); skips loop/dm and partitions like sda1.
+fn is_whole_disk(name: &str) -> bool {
+    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") {
+        name.chars().all(|c| c.is_ascii_alphabetic())
+    } else if name.starts_with("nvme") {
+        !name.contains('p')
+    } else if let Some(rest) = name.strip_prefix("mmcblk") {
+        // mmcblk0 yes; mmcblk0p1 / mmcblk0boot0 / mmcblk0rpmb no
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+    } else {
+        name.starts_with("zram")
+    }
+}
+
+/// Decodes the octal escapes the kernel writes in /proc/mounts (`\040`, `\011`, `\012`, `\134`).
+fn unescape_mount_field(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            let v = b[i + 1..i + 4]
+                .iter()
+                .fold(0u32, |acc, c| acc * 8 + u32::from(c - b'0'));
+            if let Ok(byte) = u8::try_from(v) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn read_mounts() -> Vec<MountSnapshot> {
@@ -1289,7 +1356,7 @@ fn read_mounts() -> Vec<MountSnapshot> {
             continue;
         }
         let dev = cols[0];
-        let mp = cols[1].replace("\\040", " ");
+        let mp = unescape_mount_field(cols[1]);
         let fstype = cols[2];
         if !dev.starts_with("/dev/") || fstype == "squashfs" || fstype == "autofs" {
             continue;
@@ -1450,9 +1517,21 @@ fn find_primary_fan(sensors: &[SensorReading]) -> Option<u32> {
 }
 
 fn read_battery() -> BatterySnapshot {
-    for name in ["BAT0", "BAT1", "BATT"] {
+    let mut names: Vec<String> = fs::read_dir("/sys/class/power_supply")
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    for name in names {
         let base = format!("/sys/class/power_supply/{name}");
-        if !Path::new(&base).exists() {
+        let is = |file: &str, want: &str| {
+            fs::read_to_string(format!("{base}/{file}")).is_ok_and(|s| s.trim() == want)
+        };
+        // scope=Device are mouse / headset / gamepad batteries, not the laptop's
+        if !is("type", "Battery") || is("scope", "Device") {
             continue;
         }
         let capacity_pct = read_u32_file(&format!("{base}/capacity")).unwrap_or(0);
@@ -1508,7 +1587,28 @@ fn read_battery() -> BatterySnapshot {
     BatterySnapshot::default()
 }
 
-fn parse_proc_stat(s: &str) -> Option<(String, char, i32, u64, u64, i32, u32)> {
+struct ProcStat {
+    comm: String,
+    state: char,
+    ppid: i32,
+    utime: u64,
+    stime: u64,
+    nice: i32,
+    threads: u32,
+    start_time: u64,
+}
+
+/// Reads a /proc file whose content may include arbitrary bytes (process names are not always UTF-8).
+fn read_lossy(path: &str) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn read_proc_stat(pid: i32) -> Option<ProcStat> {
+    parse_proc_stat(&read_lossy(&format!("/proc/{pid}/stat"))?)
+}
+
+fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     let lp = s.find('(')?;
     let rp = s.rfind(')')?;
     if rp <= lp {
@@ -1516,22 +1616,23 @@ fn parse_proc_stat(s: &str) -> Option<(String, char, i32, u64, u64, i32, u32)> {
     }
     let comm = s.get(lp + 1..rp)?.to_string();
     let rest: Vec<&str> = s.get(rp + 2..)?.split_whitespace().collect();
-    if rest.len() < 18 {
+    if rest.len() < 20 {
         return None;
     }
-    let state = rest[0].chars().next().unwrap_or('?');
-    let ppid = rest[1].parse::<i32>().unwrap_or(0);
-    let utime = rest[11].parse::<u64>().unwrap_or(0);
-    let stime = rest[12].parse::<u64>().unwrap_or(0);
-    let nice = rest[16].parse::<i32>().unwrap_or(0);
-    let threads = rest[17].parse::<u32>().unwrap_or(1);
-    Some((comm, state, ppid, utime, stime, nice, threads))
+    Some(ProcStat {
+        comm,
+        state: rest[0].chars().next().unwrap_or('?'),
+        ppid: rest[1].parse().unwrap_or(0),
+        utime: rest[11].parse().unwrap_or(0),
+        stime: rest[12].parse().unwrap_or(0),
+        nice: rest[16].parse().unwrap_or(0),
+        threads: rest[17].parse().unwrap_or(1),
+        start_time: rest[19].parse().ok()?,
+    })
 }
 
-fn read_proc_status(pid: i32) -> (u32, u64, u64) {
-    let Ok(txt) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return (0, 0, 0);
-    };
+fn read_proc_status(pid: i32) -> Option<(u32, u64, u64)> {
+    let txt = read_lossy(&format!("/proc/{pid}/status"))?;
     let mut uid = 0u32;
     let mut rss = 0u64;
     let mut swap = 0u64;
@@ -1548,7 +1649,7 @@ fn read_proc_status(pid: i32) -> (u32, u64, u64) {
             swap = v;
         }
     }
-    (uid, rss, swap)
+    Some((uid, rss, swap))
 }
 
 fn read_proc_cmdline(pid: i32, fallback: &str) -> String {
@@ -1572,7 +1673,7 @@ fn read_proc_cmdline(pid: i32, fallback: &str) -> String {
 }
 
 fn read_proc_cgroup(pid: i32, fallback_comm: &str) -> (String, String) {
-    let Ok(txt) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+    let Some(txt) = read_lossy(&format!("/proc/{pid}/cgroup")) else {
         return (String::new(), fallback_comm.to_string());
     };
     // cgroup v2 line: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/miau-shell.service"
@@ -1701,7 +1802,7 @@ fn read_proc_gpu_and_sockets(
                 for line in info.lines() {
                     if let Some(v) = line.strip_prefix("drm-client-id:") {
                         client_id = v.trim().parse::<u64>().ok();
-                    } else if line.starts_with("drm-engine-") {
+                    } else if is_drm_engine_time(line) {
                         if let Some((_, val)) = line.split_once(':') {
                             if let Some(num) = val.split_whitespace().next() {
                                 if let Ok(ns) = num.parse::<u64>() {
@@ -1724,6 +1825,11 @@ fn read_proc_gpu_and_sockets(
         }
     }
     (total_gpu_ns, net_sockets)
+}
+
+/// `drm-engine-<name>: <n> ns` is busy time; `drm-engine-capacity-<name>: <n>` is an engine count.
+fn is_drm_engine_time(line: &str) -> bool {
+    line.starts_with("drm-engine-") && !line.starts_with("drm-engine-capacity-")
 }
 
 fn load_uid_map() -> HashMap<u32, String> {
@@ -1805,5 +1911,62 @@ pub fn state_label(st: char) -> &'static str {
         'Z' => "Zombie",
         'I' => "Inactivo",
         _ => "Otro",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_with_hostile_comm() {
+        let s = "42 (a) b (c) S 7 1 1 0 -1 0 0 0 0 0 11 22 0 0 20 -5 3 0 9876 1 2";
+        let p = parse_proc_stat(s).unwrap();
+        assert_eq!(p.comm, "a) b (c");
+        assert_eq!((p.state, p.ppid, p.utime, p.stime), ('S', 7, 11, 22));
+        assert_eq!((p.nice, p.threads, p.start_time), (-5, 3, 9876));
+        assert!(parse_proc_stat("42 (x) S 1 2").is_none());
+    }
+
+    #[test]
+    fn mount_escapes() {
+        assert_eq!(unescape_mount_field(r"/run/a\040b\011c\134d"), "/run/a b\tc\\d");
+        assert_eq!(unescape_mount_field(r"/x\04"), r"/x\04");
+        assert_eq!(unescape_mount_field("/ñandú"), "/ñandú");
+    }
+
+    #[test]
+    fn whole_disks() {
+        for d in ["sda", "nvme0n1", "mmcblk0", "zram0", "vdb"] {
+            assert!(is_whole_disk(d), "{d}");
+        }
+        for d in ["sda1", "nvme0n1p2", "mmcblk0p1", "mmcblk0boot0", "loop0", "dm-0"] {
+            assert!(!is_whole_disk(d), "{d}");
+        }
+    }
+
+    #[test]
+    fn drm_capacity_is_not_time() {
+        assert!(is_drm_engine_time("drm-engine-render:\t123 ns"));
+        assert!(!is_drm_engine_time("drm-engine-capacity-video:\t2"));
+    }
+
+    #[test]
+    fn signals_and_nice_require_matching_start_time() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = read_proc_stat(pid).unwrap().start_time;
+
+        assert!(send_signal(pid, start + 1, libc::SIGKILL).is_err());
+        assert!(adjust_process_nice(pid, start + 1, 1).is_err());
+        assert!(child.try_wait().unwrap().is_none(), "wrong identity must not be signalled");
+
+        let before = read_proc_stat(pid).unwrap().nice;
+        assert_eq!(adjust_process_nice(pid, start, 1), Ok((before + 1).min(19)));
+        assert_eq!(send_signal(pid, start, libc::SIGTERM), Ok(()));
+        child.wait().unwrap();
+        assert!(send_signal(pid, start, libc::SIGTERM).is_err());
+        assert!(send_signal(1, 0, libc::SIGTERM).is_err());
+        assert!(send_signal(-1, 0, libc::SIGTERM).is_err());
     }
 }

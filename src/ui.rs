@@ -2,7 +2,7 @@ use crate::charts::{draw_area_chart, draw_cat_emblem, draw_donut_gauge};
 use crate::icons::{make_icon_image, IconResolver};
 use crate::sysinfo::{
     control_user_service, format_bytes, format_rate, format_uptime, inspect_process,
-    list_systemd_services, read_service_logs, send_signal, set_process_nice, state_label,
+    adjust_process_nice, list_systemd_services, read_service_logs, send_signal, state_label,
     HistoryBuffers, ProcessInfo, SensorKind, ServiceInfo, SystemCollector, SystemSnapshot,
 };
 use gtk4::gdk;
@@ -60,7 +60,8 @@ struct AppModel {
     proc_tree: bool,
     sort_col: SortCol,
     sort_desc: bool,
-    selected_pid: Option<i32>,
+    /// `(pid, start_time)`: a recycled PID never inherits the selection.
+    selected_pid: Option<(i32, u64)>,
 
     // Services tab state
     svc_user_scope: bool,
@@ -1173,7 +1174,7 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 .iter()
                 .filter(|p| pid_set.contains(&p.pid))
                 .collect();
-            kids.sort_by(|a, b| b.rss_bytes.cmp(&a.rss_bytes));
+            kids.sort_by_key(|p| std::cmp::Reverse(p.rss_bytes));
 
             let icons = mm.icons.clone();
             for p in kids {
@@ -1205,9 +1206,9 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 let k_btn = gtk4::Button::with_label("×");
                 k_btn.add_css_class("mini-danger-btn");
                 k_btn.set_tooltip_text(Some("Enviar SIGTERM a este subproceso"));
-                let pid_k = p.pid;
+                let (pid_k, start_k) = (p.pid, p.start_time);
                 let sl_c = sl.clone();
-                k_btn.connect_clicked(move |_| match send_signal(pid_k, libc::SIGTERM) {
+                k_btn.connect_clicked(move |_| match send_signal(pid_k, start_k, libc::SIGTERM) {
                     Ok(()) => sl_c.set_text(&format!("SIGTERM enviado a PID {pid_k}")),
                     Err(e) => sl_c.set_text(&format!("Error al terminar PID {pid_k}: {e}")),
                 });
@@ -1414,7 +1415,15 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 mm.selected_app_key
                     .as_ref()
                     .and_then(|k| mm.snapshot.app_groups.iter().find(|g| &g.key == k))
-                    .map(|g| g.pids.clone())
+                    .map(|g| {
+                        let set: HashSet<i32> = g.pids.iter().copied().collect();
+                        mm.snapshot
+                            .processes
+                            .iter()
+                            .filter(|p| set.contains(&p.pid))
+                            .map(|p| (p.pid, p.start_time))
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default()
             };
             if pids.is_empty() {
@@ -1422,8 +1431,8 @@ fn build_apps_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 return;
             }
             let mut ok = 0;
-            for pid in &pids {
-                if send_signal(*pid, sig).is_ok() {
+            for &(pid, start) in &pids {
+                if send_signal(pid, start, sig).is_ok() {
                     ok += 1;
                 }
             }
@@ -1708,7 +1717,7 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
         let ic = insp_cmd.clone();
         Rc::new(move || {
             let sel = m.borrow().selected_pid;
-            let Some(pid) = sel else {
+            let Some((pid, start)) = sel else {
                 iic.set_visible(false);
                 im.set_text("Selecciona un proceso arriba para ver su desglose smaps_rollup, FDs y comando.");
                 ip.set_text("");
@@ -1718,10 +1727,16 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
             let (proc_snap, icons) = {
                 let mm = m.borrow();
                 (
-                    mm.snapshot.processes.iter().find(|p| p.pid == pid).cloned(),
+                    mm.snapshot
+                        .processes
+                        .iter()
+                        .find(|p| p.pid == pid && p.start_time == start)
+                        .cloned(),
                     mm.icons.clone(),
                 )
             };
+            // Gone from the snapshot: do not show another process that got the same PID
+            let detail = proc_snap.as_ref().and_then(|_| inspect_process(pid));
             if let Some(ref p) = proc_snap {
                 let ic_name = icons.icon_for_process(&p.name, &p.cmdline, &p.cgroup_app);
                 if std::path::Path::new(&ic_name).is_file() {
@@ -1733,7 +1748,7 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
             } else {
                 iic.set_visible(false);
             }
-            if let Some(d) = inspect_process(pid) {
+            if let Some(d) = detail {
                 let extra = proc_snap
                     .map(|p| {
                         format!(
@@ -1773,7 +1788,7 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
         })
     };
 
-    let visible_pids: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+    let visible_pids: Rc<RefCell<Vec<(i32, u64)>>> = Rc::new(RefCell::new(Vec::new()));
 
     let update: Rc<dyn Fn()> = {
         let m = model.clone();
@@ -1948,18 +1963,17 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
                 row.append(&usr_l);
 
                 lb.append(&row);
-                vp.borrow_mut().push(p.pid);
-                if sel_pid == Some(p.pid) {
+                vp.borrow_mut().push((p.pid, p.start_time));
+                if sel_pid == Some((p.pid, p.start_time)) {
                     row_to_select = Some(idx as i32);
                 }
             }
 
-            if let Some(i) = row_to_select {
-                if let Some(r) = lb.row_at_index(i) {
-                    lb.select_row(Some(&r));
-                }
+            match row_to_select.and_then(|i| lb.row_at_index(i)) {
+                // Selecting the row already refreshes the inspector
+                Some(r) => lb.select_row(Some(&r)),
+                None => ri(),
             }
-            ri();
         })
     };
 
@@ -1972,8 +1986,9 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
         list_box.connect_row_selected(move |_lb, row_opt| {
             if let Some(r) = row_opt {
                 let i = r.index() as usize;
-                if let Some(&pid) = vp.borrow().get(i) {
-                    m.borrow_mut().selected_pid = Some(pid);
+                let id = vp.borrow().get(i).copied();
+                if id.is_some() {
+                    m.borrow_mut().selected_pid = id;
                     ri();
                 }
             }
@@ -2013,11 +2028,11 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
         let m = model.clone();
         let am = action_msg.clone();
         btn.connect_clicked(move |_| {
-            let Some(pid) = m.borrow().selected_pid else {
+            let Some((pid, start)) = m.borrow().selected_pid else {
                 am.set_text("Selecciona un proceso primero.");
                 return;
             };
-            match send_signal(pid, sig) {
+            match send_signal(pid, start, sig) {
                 Ok(()) => am.set_text(&format!("{name} enviado a PID {pid}")),
                 Err(e) => am.set_text(&format!("Error: {e}")),
             }
@@ -2029,24 +2044,13 @@ fn build_processes_page(model: Rc<RefCell<AppModel>>) -> PageHandle {
         let m = model.clone();
         let am = action_msg.clone();
         btn.connect_clicked(move |_| {
-            let cur = {
-                let mm = m.borrow();
-                mm.selected_pid.and_then(|pid| {
-                    mm.snapshot
-                        .processes
-                        .iter()
-                        .find(|p| p.pid == pid)
-                        .map(|p| (pid, p.nice))
-                })
-            };
-            let Some((pid, nice)) = cur else {
+            let Some((pid, start)) = m.borrow().selected_pid else {
                 am.set_text("Selecciona un proceso primero.");
                 return;
             };
-            let target = (nice + delta).clamp(-20, 19);
-            match set_process_nice(pid, target) {
-                Ok(()) => am.set_text(&format!("Prioridad de PID {pid} cambiada a nice {target}")),
-                Err(e) => am.set_text(&format!("Sin permiso (requiere root para subir): {e}")),
+            match adjust_process_nice(pid, start, delta) {
+                Ok(nice) => am.set_text(&format!("Prioridad de PID {pid} cambiada a nice {nice}")),
+                Err(e) => am.set_text(&format!("No se pudo cambiar la prioridad (subirla requiere root): {e}")),
             }
         });
     }
@@ -2623,20 +2627,30 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
     vbox.append(&paned);
 
     let visible_units: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    // True while the list restores its own selection, so logs are not reloaded on every keystroke
+    let restoring_sel = Rc::new(Cell::new(false));
+    // Shown when the next reload finishes (result of start / restart / stop)
+    let after_load_msg: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let log_gen = Rc::new(Cell::new(0u64));
 
     let render_services_list: Rc<dyn Fn()> = {
         let m = model.clone();
         let lb = list_box.clone();
         let vu = visible_units.clone();
+        let restoring = restoring_sel.clone();
         Rc::new(move || {
             while let Some(c) = lb.first_child() {
                 lb.remove(&c);
             }
             vu.borrow_mut().clear();
 
-            let (q, svcs) = {
+            let (q, svcs, selected) = {
                 let mm = m.borrow();
-                (mm.svc_search.to_lowercase(), mm.services.clone())
+                (
+                    mm.svc_search.to_lowercase(),
+                    mm.services.clone(),
+                    mm.selected_service.clone(),
+                )
             };
 
             for s in &svcs {
@@ -2678,6 +2692,13 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
                 lb.append(&row);
                 vu.borrow_mut().push(s.unit.clone());
             }
+
+            let sel_idx = selected.and_then(|u| vu.borrow().iter().position(|v| *v == u));
+            if let Some(r) = sel_idx.and_then(|i| lb.row_at_index(i as i32)) {
+                restoring.set(true);
+                lb.select_row(Some(&r));
+                restoring.set(false);
+            }
         })
     };
 
@@ -2687,6 +2708,7 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
         let render = render_services_list.clone();
         let gen_c = svc_req_gen.clone();
         let msg_c = svc_msg.clone();
+        let after_c = after_load_msg.clone();
         Rc::new(move |reload_from_systemd: bool| {
             let (user_scope, is_empty) = {
                 let mm = m.borrow();
@@ -2704,12 +2726,13 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
                 let r2 = render.clone();
                 let g2 = gen_c.clone();
                 let msg2 = msg_c.downgrade();
+                let after2 = after_c.clone();
                 glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
                     Ok(svcs) => {
                         if g2.get() == my_gen {
                             m2.borrow_mut().services = svcs;
                             if let Some(l) = msg2.upgrade() {
-                                l.set_text("");
+                                l.set_text(&after2.take());
                             }
                             r2();
                         }
@@ -2728,8 +2751,12 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
         let m = model.clone();
         let vu = visible_units.clone();
         let lv = log_view.clone();
-        let log_gen = Rc::new(Cell::new(0u64));
+        let log_gen = log_gen.clone();
+        let restoring = restoring_sel.clone();
         list_box.connect_row_selected(move |_lb, row_opt| {
+            if restoring.get() {
+                return;
+            }
             if let Some(r) = row_opt {
                 let i = r.index() as usize;
                 if let Some(unit) = vu.borrow().get(i).cloned() {
@@ -2770,27 +2797,28 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
         });
     }
 
-    {
+    for (btn, other, user_scope) in [(&user_btn, &sys_btn, true), (&sys_btn, &user_btn, false)] {
         let m = model.clone();
         let upd = update.clone();
-        let ub = user_btn.clone();
-        let sb = sys_btn.clone();
-        user_btn.connect_clicked(move |_| {
-            m.borrow_mut().svc_user_scope = true;
-            ub.add_css_class("chip-active");
-            sb.remove_css_class("chip-active");
-            upd(true);
-        });
-    }
-    {
-        let m = model.clone();
-        let upd = update.clone();
-        let ub = user_btn.clone();
-        let sb = sys_btn.clone();
-        sys_btn.connect_clicked(move |_| {
-            m.borrow_mut().svc_user_scope = false;
-            sb.add_css_class("chip-active");
-            ub.remove_css_class("chip-active");
+        let render = render_services_list.clone();
+        let other = other.clone();
+        let lv = log_view.clone();
+        let log_gen = log_gen.clone();
+        btn.connect_clicked(move |b| {
+            {
+                let mut mm = m.borrow_mut();
+                if mm.svc_user_scope != user_scope {
+                    // The old list and selection belong to the other systemd instance
+                    mm.svc_user_scope = user_scope;
+                    mm.selected_service = None;
+                    mm.services.clear();
+                    log_gen.set(log_gen.get().wrapping_add(1));
+                    lv.buffer().set_text("");
+                }
+            }
+            b.add_css_class("chip-active");
+            other.remove_css_class("chip-active");
+            render();
             upd(true);
         });
     }
@@ -2803,10 +2831,18 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
         let m = model.clone();
         let msg = svc_msg.clone();
         let upd = update.clone();
+        let vu = visible_units.clone();
+        let after = after_load_msg.clone();
         btn.connect_clicked(move |_| {
             let (user_scope, unit_opt) = {
                 let mm = m.borrow();
-                (mm.svc_user_scope, mm.selected_service.clone())
+                (
+                    mm.svc_user_scope,
+                    // Never act on a unit the search is currently hiding
+                    mm.selected_service
+                        .clone()
+                        .filter(|u| vu.borrow().contains(u)),
+                )
             };
             if !user_scope {
                 msg.set_text("Los servicios de sistema requieren sudo; usa la vista Usuario para controlarlos.");
@@ -2825,11 +2861,10 @@ fn build_services_page(model: Rc<RefCell<AppModel>>) -> ServicesHandle {
             });
             let msg_w = msg.downgrade();
             let upd2 = upd.clone();
+            let after2 = after.clone();
             glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
                 Ok(Ok(())) => {
-                    if let Some(l) = msg_w.upgrade() {
-                        l.set_text(&format!("'{act}' aplicado a {unit}"));
-                    }
+                    *after2.borrow_mut() = format!("'{act}' aplicado a {unit}");
                     upd2(true);
                     glib::ControlFlow::Break
                 }
@@ -2979,32 +3014,6 @@ fn make_kv_bar_row_opt_icon(
     wrap.append(&top);
     wrap.append(&bar);
     wrap
-}
-
-fn make_apps_header_row() -> gtk4::Box {
-    let r = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    r.add_css_class("table-header");
-    let cols = [
-        ("Aplicación", 0, true),
-        ("Procs", 70, false),
-        ("CPU %", 82, false),
-        ("RAM CGroup", 112, false),
-        ("RAM RSS", 100, false),
-        ("Disco I/O", 95, false),
-    ];
-    for (title, w, exp) in cols {
-        let l = gtk4::Label::new(Some(title));
-        l.add_css_class("table-hdr-lbl");
-        if exp {
-            l.set_hexpand(true);
-            l.set_halign(gtk4::Align::Start);
-        } else {
-            l.set_size_request(w, -1);
-            l.set_xalign(1.0);
-        }
-        r.append(&l);
-    }
-    r
 }
 
 fn clear_box(b: &gtk4::Box) {

@@ -41,11 +41,11 @@ fn main() {
 
     let app = gtk4::Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app| {
-        ui::apply_css();
         if let Some(existing) = app.active_window() {
             existing.present();
             return;
         }
+        ui::apply_css();
         let win = ui::build_main_window(app);
         win.present();
         glib::timeout_add_seconds_local_once(2, || {
