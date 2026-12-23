@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "miaunitor"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "dirs",
  "gtk4",

@@ -1,5 +1,6 @@
 mod charts;
-mod icons;
+mod apps;
+mod net_diag;
 mod sysinfo;
 mod ui;
 
@@ -46,8 +47,7 @@ fn main() {
             return;
         }
         ui::apply_css();
-        let win = ui::build_main_window(app);
-        win.present();
+        ui::build(app);
         glib::timeout_add_seconds_local_once(2, || {
             trim_heap();
         });
