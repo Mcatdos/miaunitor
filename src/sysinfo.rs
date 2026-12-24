@@ -67,6 +67,24 @@ pub struct MemSnapshot {
     pub zram: ZramInfo,
     pub zswap: ZswapInfo,
     pub swap_devices: Vec<SwapDeviceInfo>,
+    /// Memory of the programs that is in use right now, without what was compressed or sent to the disk.
+    pub programs_bytes: u64,
+    /// Files in `/tmp` and the like, and memory several programs share.
+    pub shared_bytes: u64,
+    /// What zswap takes. What zram takes is in `zram`.
+    pub zswap_bytes: u64,
+}
+
+impl MemSnapshot {
+    /// Memory taken by what was compressed to make room. It belongs to no process.
+    pub fn compressed_bytes(&self) -> u64 {
+        self.zram.mem_used_bytes + self.zswap_bytes
+    }
+
+    /// What is in use and is nothing of the above: Linux itself and its drivers.
+    pub fn system_bytes(&self) -> u64 {
+        self.used_bytes.saturating_sub(self.programs_bytes + self.shared_bytes + self.compressed_bytes())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1046,6 +1064,12 @@ fn read_mem_snapshot() -> MemSnapshot {
             m.swap_total_bytes = v * 1024;
         } else if let Some(v) = parse_kb_line(line, "SwapFree:") {
             swap_free = v * 1024;
+        } else if let Some(v) = parse_kb_line(line, "AnonPages:") {
+            m.programs_bytes = v * 1024;
+        } else if let Some(v) = parse_kb_line(line, "Shmem:") {
+            m.shared_bytes = v * 1024;
+        } else if let Some(v) = parse_kb_line(line, "Zswap:") {
+            m.zswap_bytes = v * 1024;
         }
     }
     m.used_bytes = m.total_bytes.saturating_sub(m.available_bytes);
@@ -1273,7 +1297,8 @@ fn read_mounts() -> Vec<MountSnapshot> {
         let dev = cols[0];
         let mp = unescape_mount_field(cols[1]);
         let fstype = cols[2];
-        if !dev.starts_with("/dev/") || fstype == "squashfs" || fstype == "autofs" {
+        // The folders that live in memory are not in any device
+        if !(dev.starts_with("/dev/") || fstype == "tmpfs") || fstype == "squashfs" || fstype == "autofs" {
             continue;
         }
         if !seen_dev.insert(format!("{dev}:{mp}")) {
@@ -1706,6 +1731,16 @@ mod tests {
         assert_eq!(format_bytes(300 << 20), "300 MB");
         assert_eq!(format_bytes(3 << 30), "3.00 GB");
         assert_eq!(format_rate(1536.0), "1.5 KB/s");
+    }
+
+    #[test]
+    fn memory_parts_add_up_to_what_is_in_use() {
+        let mut m = MemSnapshot { used_bytes: 5600, programs_bytes: 1800, shared_bytes: 400, zswap_bytes: 100, ..Default::default() };
+        m.zram.mem_used_bytes = 2600;
+        assert_eq!((m.compressed_bytes(), m.system_bytes()), (2700, 700));
+        // The numbers are not all read at the same instant
+        m.used_bytes = 4000;
+        assert_eq!(m.system_bytes(), 0);
     }
 
     #[test]

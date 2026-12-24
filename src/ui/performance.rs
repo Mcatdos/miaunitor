@@ -376,6 +376,16 @@ impl State {
         let compressed = label("", "hint");
         compressed.set_wrap(true);
         self.view.append(&compressed);
+        self.view.append(&label("En qué se va la memoria en uso", "part-section"));
+        let uses = GaugeList::new("bar-mem");
+        self.view.append(&uses.root);
+        let folders_title = label("Carpetas que viven en la memoria", "part-section");
+        self.view.append(&folders_title);
+        let folders = GaugeList::new("bar-disk");
+        self.view.append(&folders.root);
+        let folders_note = label("Lo que se guarda ahí ocupa memoria, o swap si lleva rato sin usarse. Se vacían al reiniciar.", "hint");
+        folders_note.set_wrap(true);
+        self.view.append(&folders_note);
         Box::new(move |s| {
             let m = &s.mem;
             let total = m.total_bytes.max(1) as f64;
@@ -419,6 +429,34 @@ impl State {
                 notes.push("Este equipo no tiene swap.".into());
             }
             set_text(&compressed, &notes.join(" "));
+            let mut parts = vec![("Programas abiertos", m.programs_bytes)];
+            if z.present || m.zswap.enabled {
+                parts.push(("Memoria comprimida: lo que los programas llevan rato sin usar", m.compressed_bytes()));
+            }
+            parts.push(("Archivos temporales y memoria compartida entre programas", m.shared_bytes));
+            parts.push(("Linux y sus controladores", m.system_bytes()));
+            let items: Vec<_> = parts
+                .into_iter()
+                .map(|(name, bytes)| {
+                    let part = bytes as f64 / total;
+                    (name.into(), format!("{}  ·  {:.0} %", format_bytes(bytes), part * 100.0), part, false)
+                })
+                .collect();
+            uses.set(&items);
+            let items: Vec<_> = s
+                .mounts
+                .iter()
+                .filter(|m| m.fs_type == "tmpfs")
+                .map(|m| (m, m.total_bytes.saturating_sub(m.avail_bytes)))
+                .filter(|(m, used)| m.mount_point == "/tmp" || *used > 16 << 20)
+                .map(|(m, used)| {
+                    let value = format!("{} de {} como máximo", format_bytes(used), format_bytes(m.total_bytes));
+                    (m.mount_point.clone(), value, m.used_pct / 100.0, m.used_pct >= 90.0)
+                })
+                .collect();
+            folders_title.set_visible(!items.is_empty());
+            folders_note.set_visible(!items.is_empty());
+            folders.set(&items);
         })
     }
 
